@@ -1,10 +1,12 @@
 # Copyright (c) 2026, redDog RL contributors.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Heading command with fixed-proportion buckets and terrain-dependent speed cap.
+"""K204-style heading command with fixed-proportion buckets and terrain speed caps.
 
 Implements ``docs/design.md`` section 4.3.  The heading controller itself is the K204 one:
 ``wz = clip(stiffness * wrap(heading_target - heading), -1, 1)`` with ``stiffness = 1.0``.
+Yaw-rate inputs are low-pass filtered and integrated into ``heading_target``, matching the
+K204 keyboard/joystick behavior instead of a fixed heading-offset step.
 """
 
 from __future__ import annotations
@@ -35,6 +37,11 @@ class RedDogVelocityCommand(CommandTerm):
 
         self.vel_command_b = torch.zeros(self.num_envs, 3, device=self.device)
         self.heading_target = torch.zeros(self.num_envs, device=self.device)
+        # K204 keyboard semantics: a filtered yaw-rate input is integrated into the heading
+        # target while it is held.  The policy still sees only the resulting wz command.
+        self.yaw_rate_cmd = torch.zeros(self.num_envs, device=self.device)
+        self.yaw_rate_timer = torch.zeros(self.num_envs, device=self.device)
+        self.filtered_yaw_rate = torch.zeros(self.num_envs, device=self.device)
         # True for the stop bucket only.  Turn-in-place also has vx=vy=0 but must keep its
         # heading-controller wz, so this flag is set from the sampled bucket, not from vx/vy.
         self.is_standing_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -97,6 +104,36 @@ class RedDogVelocityCommand(CommandTerm):
         self._update_command()
         return extras
 
+    def compute(self, dt: float):
+        """CommandTerm.compute plus K204's yaw-rate integration.
+
+        Reimplemented because the base class calls ``_update_command`` directly; the yaw
+        target must advance exactly once per environment step, including in manual play.
+        """
+        self._update_metrics()
+        self.time_left -= dt
+        resample_ids = (self.time_left <= 0.0).nonzero().flatten()
+        if len(resample_ids) > 0:
+            self._resample(resample_ids)
+        self._advance_yaw_rate(dt)
+        self._update_command()
+
+    def _advance_yaw_rate(self, dt: float):
+        """K204: low-pass the yaw-rate input, then integrate it into the heading target.
+
+        K204 uses a 0.5 Hz first-order filter, a 5 ms keyboard update and a 0.8 rad/s max
+        input.  Training runs at 50 Hz, so the same cutoff and integration are applied at
+        the control step; after a rate expires the target latches and the heading
+        controller closes the remaining error smoothly.
+        """
+        active = torch.where(
+            self.yaw_rate_timer > 0.0, self.yaw_rate_cmd, torch.zeros_like(self.yaw_rate_cmd)
+        )
+        alpha = 1.0 - math.exp(-2.0 * math.pi * self.cfg.yaw_rate_cutoff_hz * dt)
+        self.filtered_yaw_rate += alpha * (active - self.filtered_yaw_rate)
+        self.heading_target[:] = wrap_to_pi(self.heading_target + self.filtered_yaw_rate * dt)
+        self.yaw_rate_timer[:] = torch.clamp(self.yaw_rate_timer - dt, min=0.0)
+
     def _resample_command(self, env_ids: Sequence[int] | slice):
         if isinstance(env_ids, slice):
             ids = torch.arange(self.num_envs, device=self.device)[env_ids]
@@ -127,7 +164,7 @@ class RedDogVelocityCommand(CommandTerm):
 
         vx = torch.zeros(n, device=self.device)
         vy = torch.zeros(n, device=self.device)
-        delta = torch.zeros(n, device=self.device)
+        yaw_rate = torch.zeros(n, device=self.device)
         side = torch.where(torch.rand(n, device=self.device) < 0.5, -1.0, 1.0)
         lateral_cap = torch.tensor(cfg.lateral_speed_cap, dtype=torch.float, device=self.device)[category]
 
@@ -138,42 +175,46 @@ class RedDogVelocityCommand(CommandTerm):
             high = torch.maximum(high, low)
             vx = torch.where(mask_straight, low + torch.rand_like(vx) * (high - low), vx)
 
-        # turn in place: +/- [0.1, pi] rad heading offset (M20's full yaw range)
+        # turn in place: yaw-rate input +/- [0.1, 0.8] rad/s (K204 keyboard max is 0.8)
         if mask_turn.any():
-            mag = cfg.turn_heading[0] + torch.rand_like(vx) * (cfg.turn_heading[1] - cfg.turn_heading[0])
-            delta = torch.where(mask_turn, side * mag, delta)
+            mag = cfg.turn_yaw_rate[0] + torch.rand_like(vx) * (
+                cfg.turn_yaw_rate[1] - cfg.turn_yaw_rate[0]
+            )
+            yaw_rate = torch.where(mask_turn, side * mag, yaw_rate)
 
-        # precision: vx in {0, 0.5, 1, 2} clipped to cap, +/- [0.1, 0.3] rad heading offset
+        # precision: vx in {0, 0.5, 1, 2} clipped to cap, yaw rate +/- [0.1, 0.3]
         if mask_precision.any():
             choices = torch.tensor(cfg.precision_vx, dtype=torch.float, device=self.device)
             allowed = (choices.unsqueeze(0) <= cap.unsqueeze(1)).float()
             weights = allowed / allowed.sum(dim=1, keepdim=True)
             pick = torch.multinomial(weights, 1).squeeze(1)
             vx = torch.where(mask_precision, choices[pick], vx)
-            mag = cfg.precision_heading[0] + torch.rand_like(vx) * (
-                cfg.precision_heading[1] - cfg.precision_heading[0]
+            mag = cfg.precision_yaw_rate[0] + torch.rand_like(vx) * (
+                cfg.precision_yaw_rate[1] - cfg.precision_yaw_rate[0]
             )
-            delta = torch.where(mask_precision, side * mag, delta)
+            yaw_rate = torch.where(mask_precision, side * mag, yaw_rate)
 
-        # pure lateral: vx = 0, vy +/- cap, heading stays at the current heading
+        # pure lateral: vx = 0, vy +/- cap, hold heading (yaw-rate input 0)
         if mask_lateral.any():
             vy = torch.where(mask_lateral, (2.0 * torch.rand_like(vy) - 1.0) * lateral_cap, vy)
 
-        # high speed: 1.5-2.0 m/s; one third straight, one third small heading,
-        # one third 0.2-0.5 rad so 2 m/s can be combined with a real turn command.
+        # high speed: 1.5-2.0 m/s; one third straight, one third small yaw rate,
+        # one third 0.1-0.3 rad/s so 2 m/s can be combined with a real turn.
         if mask_high.any():
             low, high = cfg.high_speed_vx
             vx = torch.where(mask_high, low + torch.rand_like(vx) * (high - low), vx)
             roll = torch.rand_like(vx)
-            small = torch.rand_like(vx) * cfg.high_speed_heading
-            large = cfg.high_speed_turn_heading[0] + torch.rand_like(vx) * (
-                cfg.high_speed_turn_heading[1] - cfg.high_speed_turn_heading[0]
+            small = cfg.high_speed_small_yaw_rate[0] + torch.rand_like(vx) * (
+                cfg.high_speed_small_yaw_rate[1] - cfg.high_speed_small_yaw_rate[0]
+            )
+            large = cfg.high_speed_turn_yaw_rate[0] + torch.rand_like(vx) * (
+                cfg.high_speed_turn_yaw_rate[1] - cfg.high_speed_turn_yaw_rate[0]
             )
             mag = torch.where(roll < 0.5, small, large)
             no_turn = roll < 1.0 / 3.0
-            delta = torch.where(mask_high & ~no_turn, side * mag, delta)
+            yaw_rate = torch.where(mask_high & ~no_turn, side * mag, yaw_rate)
 
-        # combined: vx in [0.2, min(2.0, cap)], vy +/- cap (zero at high vx), heading +/- [0.1, 0.5]
+        # combined: vx in [0.2, min(2.0, cap)], vy +/- cap (zero at high vx), yaw rate +/- [0.1, 0.5]
         if mask_combined.any():
             low = torch.full_like(vx, cfg.combined_vx[0])
             high = torch.minimum(torch.full_like(vx, cfg.combined_vx[1]), cap)
@@ -182,20 +223,25 @@ class RedDogVelocityCommand(CommandTerm):
             combined_vy = (2.0 * torch.rand_like(vy) - 1.0) * lateral_cap
             combined_vy = torch.where(vx >= cfg.high_speed_vy_cutoff, torch.zeros_like(combined_vy), combined_vy)
             vy = torch.where(mask_combined, combined_vy, vy)
-            mag = cfg.combined_heading[0] + torch.rand_like(vx) * (
-                cfg.combined_heading[1] - cfg.combined_heading[0]
+            mag = cfg.combined_yaw_rate[0] + torch.rand_like(vx) * (
+                cfg.combined_yaw_rate[1] - cfg.combined_yaw_rate[0]
             )
-            delta = torch.where(mask_combined, side * mag, delta)
+            yaw_rate = torch.where(mask_combined, side * mag, yaw_rate)
 
-        # Stop keeps the current heading (heading target offset 0) and is zeroed every step.
-        delta = torch.where(mask_stop, torch.zeros_like(delta), delta)
+        # K204 integrates the rate for the hold time, then latches the heading target.
+        duration = cfg.yaw_rate_duration[0] + torch.rand_like(vx) * (
+            cfg.yaw_rate_duration[1] - cfg.yaw_rate_duration[0]
+        )
+        duration = torch.where(yaw_rate.abs() > 1.0e-6, duration, torch.zeros_like(duration))
         self.is_standing_env[ids] = mask_stop
 
         self.vel_command_b[ids, 0] = vx
         self.vel_command_b[ids, 1] = vy
 
-        heading = self.robot.data.heading_w[ids]
-        self.heading_target[ids] = wrap_to_pi(heading + delta)
+        self.heading_target[ids] = self.robot.data.heading_w[ids]
+        self.yaw_rate_cmd[ids] = yaw_rate
+        self.yaw_rate_timer[ids] = duration
+        self.filtered_yaw_rate[ids] = 0.0
 
     def _update_command(self):
         if self.cfg.heading_command:
@@ -236,16 +282,17 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     rel_combined: float = 0.15
 
     straight_vx: tuple[float, float] = (0.5, 2.0)
-    # M20 samples the full heading range for its pure-yaw bucket; large errors also
-    # exercise the saturated wz=+/-1 region instead of only small corrections.
-    turn_heading: tuple[float, float] = (0.1, math.pi)
-    precision_heading: tuple[float, float] = (0.1, 0.3)
+    # K204 keyboard yaw input: 0.8 rad/s max, 0.5 Hz low-pass, target integrated while held.
+    turn_yaw_rate: tuple[float, float] = (0.1, 0.8)
+    precision_yaw_rate: tuple[float, float] = (0.1, 0.3)
     precision_vx: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0)
     high_speed_vx: tuple[float, float] = (1.5, 2.0)
-    high_speed_heading: float = 0.1
-    high_speed_turn_heading: tuple[float, float] = (0.2, 0.5)
+    high_speed_small_yaw_rate: tuple[float, float] = (0.05, 0.1)
+    high_speed_turn_yaw_rate: tuple[float, float] = (0.1, 0.3)
     combined_vx: tuple[float, float] = (0.2, 2.0)
-    combined_heading: tuple[float, float] = (0.1, 0.5)
+    combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
+    yaw_rate_duration: tuple[float, float] = (1.0, 2.5)
+    yaw_rate_cutoff_hz: float = 0.5
 
     # Lateral speed cap by terrain category (flat, stairs, rough).  Kept below the forward
     # cap: a wheeled robot has much less lateral authority, especially on steps.

@@ -15,11 +15,12 @@ The viewport camera follows the robot; Alt+LMB orbits around it and the wheel zo
 RMB looks around in place and MMB pans (Isaac Sim viewport defaults).
 
 ``--manual`` replaces random command sampling with keyboard setpoints: W/S adjust
-``vx`` by 0.2, A/D adjust ``vy`` by 0.1, Q/E rotate the heading target by 0.2 rad,
-SPACE stops and holds the current heading.  At zero ``vx/vy`` with the heading target
+``vx`` by 0.2, A/D adjust ``vy`` by 0.1, and Q/E hold a K204-style yaw-rate input
+(0.8 rad/s max, 0.5 Hz low-pass, integrated into the heading target).  SPACE stops
+and holds the current heading.  At zero ``vx/vy/yaw input`` with the heading target
 reached, the manual command is treated as standing and ``wz`` is zeroed (same as the
-training stop bucket); while a Q/E heading target is still being tracked, the heading
-controller keeps producing ``wz``.
+training stop bucket); while Q/E is held, the heading controller keeps producing
+``wz``.
 Digits 1-6 select flat/stairs_up/stairs_down/boxes/rough/slopes, UP/DOWN change
 the terrain difficulty level, and R resets the robot on the current tile.
 """
@@ -50,7 +51,7 @@ parser.add_argument("--no_follow", action="store_true", help="Free camera instea
 parser.add_argument(
     "--manual",
     action="store_true",
-    help="Keyboard control: W/S vx, A/D vy, Q/E heading, SPACE stop, R reset, 1-6 terrain.",
+    help="Keyboard control: W/S vx, A/D vy, Q/E hold to turn, SPACE stop, R reset, 1-6 terrain.",
 )
 parser.add_argument("--cmd_vx", type=float, default=None, help="Initial manual vx [m/s].")
 parser.add_argument("--cmd_vy", type=float, default=None, help="Initial manual vy [m/s].")
@@ -254,14 +255,14 @@ def apply_manual_velocity(command, values) -> None:
 
 
 class ManualKeyboard:
-    """Keyboard setpoints for the command and terrain (KEY_PRESS only, so values persist)."""
+    """Keyboard setpoints for the command and terrain; Q/E are held yaw-rate inputs."""
 
     def __init__(self):
         import carb
         import omni.appwindow
 
         self.command = [0.0, 0.0]
-        self.heading_delta = 0.0
+        self.yaw_rate = 0.0
         self.request_heading_hold = False
         self.request_terrain = None
         self.request_reset = False
@@ -288,11 +289,18 @@ class ManualKeyboard:
         if released:
             self._held.discard(name)
             self._last_release[name] = time.monotonic()
+            if name in ("Q", "E"):
+                self._update_yaw_rate()
             return True
-        # X11 auto-repeat emits a RELEASE/PRESS pair every ~33 ms; ignore that PRESS.
-        if name in self._held or time.monotonic() - self._last_release.get(name, -1.0) < 0.05:
+        # X11 auto-repeat emits a RELEASE/PRESS pair every ~33 ms.  Re-add the key on
+        # the repeat PRESS, but do not run the one-shot command increment again.
+        if name in self._held:
             return True
         self._held.add(name)
+        if time.monotonic() - self._last_release.get(name, -1.0) < 0.05:
+            if name in ("Q", "E"):
+                self._update_yaw_rate()
+            return True
 
         if name == "W":
             self.command[0] += 0.2
@@ -302,14 +310,15 @@ class ManualKeyboard:
             self.command[1] += 0.1
         elif name == "D":
             self.command[1] -= 0.1
-        elif name == "Q":
-            self.heading_delta += 0.2
-            return True
-        elif name == "E":
-            self.heading_delta -= 0.2
+        elif name in ("Q", "E"):
+            self._update_yaw_rate()
+            print(f"[MANUAL] yaw rate {self.yaw_rate:+.2f} rad/s")
             return True
         elif name == "SPACE":
             self.command = [0.0, 0.0]
+            self._held.discard("Q")
+            self._held.discard("E")
+            self.yaw_rate = 0.0
             self.request_heading_hold = True
             print("[MANUAL] stop (hold heading)")
         elif name == "R":
@@ -327,6 +336,14 @@ class ManualKeyboard:
         self.command[1] = min(0.4, max(-0.4, self.command[1]))
         print(f"[MANUAL] cmd vx {self.command[0]:+.2f} vy {self.command[1]:+.2f}")
         return True
+
+    def _update_yaw_rate(self) -> None:
+        rate = 0.0
+        if "Q" in self._held:
+            rate += 0.8
+        if "E" in self._held:
+            rate -= 0.8
+        self.yaw_rate = rate
 
     def close(self) -> None:
         if self._subscription is not None:
@@ -369,6 +386,9 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
     ]
     if MANUAL_COMMAND:
         command_term.heading_target[:] = 0.0
+        command_term.yaw_rate_cmd[:] = 0.0
+        command_term.yaw_rate_timer[:] = 0.0
+        command_term.filtered_yaw_rate[:] = 0.0
         command_term._update_command()
         apply_manual_velocity(command, initial_command)
 
@@ -413,7 +433,8 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         if env.sim.has_gui:
             keyboard = ManualKeyboard()
             keyboard.command = list(initial_command)
-            print("  keyboard   : click viewport first | W/S vx | A/D vy | Q/E heading | SPACE stop | R reset")
+            print("  keyboard   : click viewport first | W/S vx | A/D vy | Q/E hold to turn | SPACE stop | R reset")
+            print("               Q/E uses K204 yaw rate: 0.8 rad/s max, 0.5 Hz ramp")
             print("               1 flat  2 stairs_up  3 stairs_down  4 boxes  5 rough  6 slopes | UP/DOWN level")
         else:
             print("  keyboard   : disabled in headless mode")
@@ -427,8 +448,15 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         """Apply the manual setpoint; zero the whole command when parked (P0 stop semantics)."""
         values = keyboard.command if keyboard is not None else initial_command
         apply_manual_velocity(command, values)
+        yaw_rate = keyboard.yaw_rate if keyboard is not None else 0.0
+        command_term.yaw_rate_cmd[:] = yaw_rate
+        command_term.yaw_rate_timer[:] = 1.0e9 if abs(yaw_rate) > 1e-6 else 0.0
         heading_error = wrap_to_pi(command_term.heading_target - robot.data.heading_w)
-        parked = abs(values[0]) < 1e-6 and abs(values[1]) < 1e-6
+        parked = (
+            abs(values[0]) < 1e-6
+            and abs(values[1]) < 1e-6
+            and abs(yaw_rate) < 1e-6
+        )
         command_term.is_standing_env[:] = (torch.abs(heading_error) < 0.05) if parked else False
         command_term._update_command()
 
@@ -460,6 +488,9 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
             reset_ids = (terminated | time_outs).nonzero(as_tuple=False).flatten()
             if reset_ids.numel() > 0:
                 command_term.heading_target[reset_ids] = 0.0
+                command_term.yaw_rate_cmd[reset_ids] = 0.0
+                command_term.yaw_rate_timer[reset_ids] = 0.0
+                command_term.filtered_yaw_rate[reset_ids] = 0.0
                 command_term._update_command()
 
         if keyboard is not None:
@@ -469,6 +500,9 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
                 if has_terrain:
                     apply_manual_velocity(command, keyboard.command)
                     command_term.heading_target[0] = 0.0
+                    command_term.yaw_rate_cmd[0] = 0.0
+                    command_term.yaw_rate_timer[0] = 0.0
+                    command_term.filtered_yaw_rate[0] = 0.0
                     command_term.is_standing_env[0] = (
                         abs(keyboard.command[0]) < 1e-6 and abs(keyboard.command[1]) < 1e-6
                     )
@@ -487,22 +521,21 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
                 keyboard.request_reset = False
                 apply_manual_velocity(command, keyboard.command)
                 command_term.heading_target[0] = 0.0
+                command_term.yaw_rate_cmd[0] = 0.0
+                command_term.yaw_rate_timer[0] = 0.0
+                command_term.filtered_yaw_rate[0] = 0.0
                 command_term.is_standing_env[0] = (
                     abs(keyboard.command[0]) < 1e-6 and abs(keyboard.command[1]) < 1e-6
                 )
                 command_term._update_command()
                 obs, _ = env.reset(torch.tensor([0], device=env.device))
                 update_manual()
-            if keyboard.heading_delta:
-                command_term.heading_target[:] = wrap_to_pi(
-                    command_term.heading_target + keyboard.heading_delta
-                )
-                keyboard.heading_delta = 0.0
-                command_term._update_command()
-                print(f"[MANUAL] heading target {command_term.heading_target[0].item():+.2f}")
             if keyboard.request_heading_hold:
                 keyboard.request_heading_hold = False
                 command_term.heading_target[:] = robot.data.heading_w
+                command_term.yaw_rate_cmd[:] = 0.0
+                command_term.yaw_rate_timer[:] = 0.0
+                command_term.filtered_yaw_rate[:] = 0.0
                 command_term._update_command()
         if MANUAL_COMMAND:
             update_manual()

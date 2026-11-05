@@ -80,8 +80,8 @@ python play.py --task RedDog-Velocity-Flat-v0 --viz kit --checkpoint logs/him_pp
 # 手动控制速度指令和地形（先点击 Viewport 获取键盘焦点）
 python play.py --task RedDog-Velocity-Rough-v0 --viz kit --manual \
     --checkpoint logs/him_ppo/red_dog_him_rough/<run>/model_13600.pt
-#   W/S: vx ±0.2   A/D: vy ±0.1   Q/E: 航向目标 ±0.2 rad   SPACE: 停车并保持当前航向
-#   vx=vy=0 且航向目标已到时按 standing 处理（wz=0）；Q/E 目标未到位时仍保留转向。
+#   W/S: vx ±0.2   A/D: vy ±0.1   Q/E: 按住转向（K204 yaw rate，0.8 rad/s 上限，0.5 Hz 斜坡）
+#   SPACE: 停车并保持当前航向；vx=vy=0、松开 Q/E 且航向到位后按 standing 处理（wz=0）
 #   1 flat  2 stairs_up  3 stairs_down  4 boxes  5 rough  6 slopes
 #   UP/DOWN: 地形难度等级   R: 原地重置
 # 也可直接给初始值，进入后仍可用键盘调：
