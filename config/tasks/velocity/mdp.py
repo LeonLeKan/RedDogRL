@@ -1,0 +1,737 @@
+# Copyright (c) 2026, redDog RL contributors.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""MDP terms for the K204 redDog environment.
+
+Every term below is the implementation of ``docs/design.md`` sections 2 and 4.  Terms that
+originate from rl_training's wheeled M20 are marked in the docstring; the reward formulas are
+ported, the weights and the redDog adaptations are the ones written in the design document.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from isaaclab.assets import Articulation, RigidObject
+from isaaclab.managers import ActionTerm, ActionTermCfg, ManagerTermBase
+from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import SceneEntityCfg
+from isaaclab.sensors import ContactSensor, RayCaster
+from isaaclab.utils import configclass
+from isaaclab.utils.math import quat_apply_inverse
+
+from config.red_dog_cfg import (
+    ACTION_CLIP,
+    ACTION_SCALE,
+    COMMAND_SCALE,
+    DOF_VEL_SCALE,
+    JOINT_NAMES,
+    OBS_FRAME_DIM,
+    OBS_HISTORY,
+    OMEGA_SCALE,
+    PHASE_CYCLE_TIME,
+    STAND_HEIGHT,
+    WHEEL_RADIUS,
+)
+
+# ------------------------------------------------------------------------------------------------
+# Gait curriculum scalar (design.md section 4.7)
+# ------------------------------------------------------------------------------------------------
+
+gait_level: float = 0.0
+"""Global gait curriculum scalar in [0, 1]; flat terrain keeps it at 0."""
+
+
+def update_gait_level_from_terrain_mean(terrain_level_mean: float | torch.Tensor) -> float:
+    """M20 mapping: 0 -> 0, (0, 3) -> exp(mean - 3), >= 3 -> 1."""
+    global gait_level
+    mean = float(torch.as_tensor(terrain_level_mean, dtype=torch.float32).mean())
+    if mean <= 0.0:
+        gait_level = 0.0
+    elif mean < 3.0:
+        gait_level = math.exp(mean - 3.0)
+    else:
+        gait_level = 1.0
+    return gait_level
+
+
+def gait_level_tensor(env) -> torch.Tensor:
+    return torch.full((env.num_envs,), gait_level, device=env.device)
+
+
+# ------------------------------------------------------------------------------------------------
+# K204 action term (16 targets, per-leg order)
+# ------------------------------------------------------------------------------------------------
+
+
+class K204Action(ActionTerm):
+    """Applies the K204 16-D action: 12 leg position targets + 4 wheel velocity targets."""
+
+    cfg: K204ActionCfg
+
+    def __init__(self, cfg: K204ActionCfg, env):
+        super().__init__(cfg, env)
+        joint_ids, joint_names = self._asset.find_joints(cfg.joint_names, preserve_order=True)
+        self._joint_ids = joint_ids
+        self._joint_names = joint_names
+        self._leg_cols = [i for i, name in enumerate(joint_names) if not name.endswith("_wheel_joint")]
+        self._wheel_cols = [i for i, name in enumerate(joint_names) if name.endswith("_wheel_joint")]
+        self._leg_ids = [joint_ids[i] for i in self._leg_cols]
+        self._wheel_ids = [joint_ids[i] for i in self._wheel_cols]
+
+        default = self._asset.data.default_joint_pos.torch[:, joint_ids]
+        self._scale = torch.tensor(cfg.scale, dtype=torch.float, device=self.device)
+        # The wheel target is action * scale; the four wheel slots have no default offset.
+        self._offset = default.clone()
+        self._offset[:, self._wheel_cols] = 0.0
+
+        self._raw_actions = torch.zeros(self.num_envs, len(joint_ids), device=self.device)
+        self._processed_actions = self._offset.clone()
+
+    @property
+    def action_dim(self) -> int:
+        return len(self._joint_ids)
+
+    @property
+    def raw_actions(self) -> torch.Tensor:
+        return self._raw_actions
+
+    @property
+    def processed_actions(self) -> torch.Tensor:
+        return self._processed_actions
+
+    def process_actions(self, actions: torch.Tensor):
+        clipped = torch.clamp(actions, -self.cfg.clip, self.cfg.clip)
+        self._raw_actions[:] = clipped
+        self._processed_actions[:] = clipped * self._scale + self._offset
+
+    def apply_actions(self):
+        self._asset.actuators.target_command.set_position_index(
+            value=self._processed_actions[:, self._leg_cols], joint_ids=self._leg_ids
+        )
+        self._asset.actuators.target_command.set_velocity_index(
+            value=self._processed_actions[:, self._wheel_cols], joint_ids=self._wheel_ids
+        )
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            env_ids = slice(None)
+        # K204 OnEnter: last_action is zeroed and the default pose is commanded on the first step.
+        self._raw_actions[env_ids] = 0.0
+        self._processed_actions[env_ids] = self._offset[env_ids]
+
+
+@configclass
+class K204ActionCfg(ActionTermCfg):
+    class_type: type = K204Action
+    joint_names: list[str] = JOINT_NAMES
+    scale: list[float] = ACTION_SCALE
+    clip: float = ACTION_CLIP
+
+
+# ------------------------------------------------------------------------------------------------
+# Observations
+# ------------------------------------------------------------------------------------------------
+
+
+def _k204_cache(env) -> dict:
+    cache = getattr(env, "_reddog_k204_cache", None)
+    if cache is None:
+        asset: Articulation = env.scene["robot"]
+        joint_ids, joint_names = asset.find_joints(JOINT_NAMES, preserve_order=True)
+        cache = {
+            "joint_ids": joint_ids,
+            "wheel_cols": [i for i, name in enumerate(joint_names) if name.endswith("_wheel_joint")],
+            "history": torch.zeros(env.num_envs, OBS_HISTORY, OBS_FRAME_DIM, device=env.device),
+            "last_step": torch.full((env.num_envs,), -1, dtype=torch.long, device=env.device),
+        }
+        env._reddog_k204_cache = cache
+    return cache
+
+
+def k204_obs(
+    env,
+    action_name: str = "k204",
+    command_name: str = "base_velocity",
+) -> torch.Tensor:
+    """The 59-D K204 frame, repeated/rolled into a newest-first 354-D history."""
+    cache = _k204_cache(env)
+    asset: Articulation = env.scene["robot"]
+
+    command = env.command_manager.get_command(command_name) * torch.tensor(
+        COMMAND_SCALE, device=env.device
+    )
+    phase = ((env.episode_length_buf.float() * env.step_dt) % PHASE_CYCLE_TIME) / PHASE_CYCLE_TIME
+    phase_obs = torch.cat([torch.sin(2 * math.pi * phase).unsqueeze(1), torch.cos(2 * math.pi * phase).unsqueeze(1)], dim=1)
+    omega = asset.data.root_ang_vel_b.torch * OMEGA_SCALE
+    gravity = asset.data.projected_gravity_b.torch
+
+    joint_ids = cache["joint_ids"]
+    joint_pos = asset.data.joint_pos.torch[:, joint_ids] - asset.data.default_joint_pos.torch[:, joint_ids]
+    joint_pos[:, cache["wheel_cols"]] = 0.0
+    joint_vel = asset.data.joint_vel.torch[:, joint_ids] * DOF_VEL_SCALE
+    last_action = env.action_manager.get_term(action_name).raw_actions
+
+    frame = torch.cat([command, phase_obs, omega, gravity, joint_pos, joint_vel, last_action], dim=1)
+    frame = torch.clamp(frame, -100.0, 100.0)
+
+    history = cache["history"]
+    step = env.episode_length_buf
+    reset_mask = step == 0
+    changed = step != cache["last_step"]
+    history[reset_mask] = frame[reset_mask].unsqueeze(1)
+    append_mask = changed & ~reset_mask
+    if append_mask.any():
+        history[append_mask] = torch.cat([frame[append_mask].unsqueeze(1), history[append_mask][:, :-1]], dim=1)
+    cache["last_step"] = step.clone()
+    return history.reshape(env.num_envs, -1)
+
+
+def k204_critic_obs(
+    env,
+    command_name: str = "base_velocity",
+    sensor_cfg: SceneEntityCfg = SceneEntityCfg("height_scanner"),
+    action_name: str = "k204",
+) -> torch.Tensor:
+    """243-D asymmetric critic observation."""
+    asset: Articulation = env.scene["robot"]
+    cache = _k204_cache(env)
+    joint_ids = cache["joint_ids"]
+    leg_cols = [i for i in range(len(joint_ids)) if i not in cache["wheel_cols"]]
+
+    command = env.command_manager.get_command(command_name)
+    joint_pos = (
+        asset.data.joint_pos.torch[:, joint_ids][:, leg_cols]
+        - asset.data.default_joint_pos.torch[:, joint_ids][:, leg_cols]
+    )
+    joint_vel = asset.data.joint_vel.torch[:, joint_ids]
+    last_action = env.action_manager.get_term(action_name).raw_actions
+    base_lin_vel = asset.data.root_lin_vel_b.torch
+
+    sensor: RayCaster = env.scene.sensors[sensor_cfg.name]
+    scan = sensor.data.pos_w.torch[:, 2].unsqueeze(1) - sensor.data.ray_hits_w.torch[..., 2] - 0.5
+
+    return torch.cat(
+        [
+            asset.data.root_ang_vel_b.torch,
+            asset.data.projected_gravity_b.torch,
+            command,
+            joint_pos,
+            joint_vel,
+            last_action,
+            base_lin_vel,
+            scan,
+        ],
+        dim=1,
+    )
+
+
+# ------------------------------------------------------------------------------------------------
+# Reward helpers
+# ------------------------------------------------------------------------------------------------
+
+
+def _terrain_category(env) -> torch.Tensor:
+    return env.reddog_terrain_category
+
+
+def _small_scan_height(env, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
+    sensor: RayCaster = env.scene.sensors[sensor_cfg.name]
+    hits = sensor.data.ray_hits_w.torch[..., 2] - env.scene.env_origins[:, 2:3]
+    valid = torch.isfinite(hits)
+    safe = torch.where(valid, hits, torch.zeros_like(hits))
+    count = valid.sum(dim=1).clamp(min=1)
+    return safe.sum(dim=1) / count
+
+
+def _joint_pos_penalty(
+    env,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    stand_still_scale: float = 5.0,
+    velocity_threshold: float = 0.5,
+    command_threshold: float = 0.1,
+) -> torch.Tensor:
+    asset: Articulation = env.scene[asset_cfg.name]
+    cmd = torch.linalg.norm(env.command_manager.get_command(command_name)[:, :2], dim=1)
+    body_vel = torch.linalg.norm(asset.data.root_lin_vel_b.torch[:, :2], dim=1)
+    deviation = torch.linalg.norm(
+        asset.data.joint_pos.torch[:, asset_cfg.joint_ids]
+        - asset.data.default_joint_pos.torch[:, asset_cfg.joint_ids],
+        dim=1,
+    )
+    return torch.where(torch.logical_or(cmd > command_threshold, body_vel > velocity_threshold), deviation, stand_still_scale * deviation)
+
+
+def track_lin_vel_xy_exp(env, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: Articulation = env.scene[asset_cfg.name]
+    error = torch.sum(
+        torch.square(env.command_manager.get_command(command_name)[:, :2] - asset.data.root_lin_vel_b.torch[:, :2]),
+        dim=1,
+    )
+    return torch.exp(-error / std**2)
+
+
+def track_ang_vel_z_exp(
+    env,
+    command_name: str,
+    std_small: float = 0.075,
+    std_large: float = 0.5,
+    small_command: float = 0.3,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+):
+    asset: Articulation = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)[:, 2]
+    error = torch.square(command - asset.data.root_ang_vel_b.torch[:, 2])
+    std = torch.where(torch.abs(command) <= small_command, torch.full_like(error, std_small), torch.full_like(error, std_large))
+    return torch.exp(-error / std**2)
+
+
+def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: RigidObject = env.scene[asset_cfg.name]
+    return torch.square(asset.data.root_lin_vel_b.torch[:, 2])
+
+
+def ang_vel_xy_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: RigidObject = env.scene[asset_cfg.name]
+    return torch.sum(torch.square(asset.data.root_ang_vel_b.torch[:, :2]), dim=1)
+
+
+def flat_orientation_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: RigidObject = env.scene[asset_cfg.name]
+    return torch.sum(torch.square(asset.data.projected_gravity_b.torch[:, :2]), dim=1)
+
+
+def base_height_l2(
+    env,
+    target_height: float,
+    deadband: float = 0.04,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    sensor_cfg: SceneEntityCfg | None = SceneEntityCfg("height_scanner_base"),
+):
+    """Height error with a deadband; on steps the target is terrain-relative."""
+    asset: RigidObject = env.scene[asset_cfg.name]
+    if sensor_cfg is not None:
+        terrain_height = _small_scan_height(env, sensor_cfg)
+    else:
+        terrain_height = torch.zeros(env.num_envs, device=env.device)
+    height = asset.data.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2] - terrain_height
+    error = torch.clamp(torch.abs(height - target_height) - deadband, min=0.0)
+    return torch.square(error)
+
+
+def joint_torques_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: Articulation = env.scene[asset_cfg.name]
+    return torch.sum(torch.square(asset.data.applied_torque.torch[:, asset_cfg.joint_ids]), dim=1)
+
+
+def joint_acc_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: Articulation = env.scene[asset_cfg.name]
+    return torch.sum(torch.square(asset.data.joint_acc.torch[:, asset_cfg.joint_ids]), dim=1)
+
+
+def action_rate_l2(env):
+    return torch.sum(torch.square(env.action_manager.action - env.action_manager.prev_action), dim=1)
+
+
+def action_smooth_l2(env):
+    cache_name = "_reddog_prev_prev_action"
+    if not hasattr(env, cache_name):
+        setattr(env, cache_name, torch.zeros_like(env.action_manager.action))
+    prev_prev = getattr(env, cache_name)
+    diff = torch.square(env.action_manager.action + prev_prev - 2.0 * env.action_manager.prev_action)
+    diff = diff * (env.action_manager.prev_action != 0) * (prev_prev != 0)
+    setattr(env, cache_name, env.action_manager.prev_action.clone())
+    return torch.sum(diff, dim=1)
+
+
+def stand_still(env, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: Articulation = env.scene[asset_cfg.name]
+    deviation = torch.sum(
+        torch.abs(
+            asset.data.joint_pos.torch[:, asset_cfg.joint_ids]
+            - asset.data.default_joint_pos.torch[:, asset_cfg.joint_ids]
+        ),
+        dim=1,
+    )
+    command = env.command_manager.get_command(command_name)
+    return deviation * (torch.linalg.norm(command, dim=1) < 0.1)
+
+
+def hipx_joint_pos_penalty(env, asset_cfg: SceneEntityCfg):
+    asset: Articulation = env.scene[asset_cfg.name]
+    return torch.sum(
+        torch.abs(
+            asset.data.joint_pos.torch[:, asset_cfg.joint_ids]
+            - asset.data.default_joint_pos.torch[:, asset_cfg.joint_ids]
+        ),
+        dim=1,
+    )
+
+
+def joint_pos_penalty_except_turn_side_cmd(
+    env,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    stand_still_scale: float = 5.0,
+    velocity_threshold: float = 0.5,
+    command_threshold: float = 0.1,
+    ang_cmd_threshold: float = 0.1,
+    y_cmd_threshold: float = 0.1,
+    xy_norm_max: float = 0.1,
+    xz_norm_max: float = 0.1,
+    sensor_cfg: SceneEntityCfg | None = SceneEntityCfg("height_scanner_base"),
+    terrain_height_threshold: float = 0.06,
+    high_terrain_penalty_scale: float = 0.1,
+):
+    """M20 term: disable for pure turn / pure lateral, reduce on high terrain."""
+    reward = _joint_pos_penalty(
+        env,
+        command_name,
+        asset_cfg,
+        stand_still_scale,
+        velocity_threshold,
+        command_threshold,
+    )
+    command = env.command_manager.get_command(command_name)
+    gate_turn = (torch.abs(command[:, 2]) > ang_cmd_threshold) & (
+        torch.linalg.norm(command[:, :2], dim=1) < xy_norm_max
+    )
+    gate_side = (torch.abs(command[:, 1]) > y_cmd_threshold) & (
+        torch.linalg.norm(torch.stack((command[:, 0], command[:, 2]), dim=1), dim=1) < xz_norm_max
+    )
+    reward = reward * (~(gate_turn | gate_side)).float()
+
+    if sensor_cfg is not None:
+        high = _small_scan_height(env, sensor_cfg) > terrain_height_threshold
+        reward = reward * torch.where(high, torch.full_like(reward, high_terrain_penalty_scale), torch.ones_like(reward))
+    return reward
+
+
+def feet_air_time_ang_z_cmd_M20(
+    env,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    threshold: float,
+    cmd_threshold: float = 0.1,
+    foot_height_threshold: float = 0.05,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+):
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    asset: Articulation = env.scene[asset_cfg.name]
+
+    first_contact = contact_sensor.compute_first_contact(env.step_dt).torch[:, sensor_cfg.body_ids]
+    last_air_time = contact_sensor.data.last_air_time.torch[:, sensor_cfg.body_ids]
+    in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
+
+    foot_height = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, 2] - env.scene.env_origins[:, 2].unsqueeze(1)
+    state_name = "_reddog_air_time_state"
+    state = getattr(env, state_name, None)
+    if state is None or state["ground_height"].shape != foot_height.shape:
+        state = {"ground_height": foot_height.clone(), "max_air_height": foot_height.clone()}
+        setattr(env, state_name, state)
+
+    ground_height = state["ground_height"]
+    max_air_height = torch.where(in_contact, state["max_air_height"], torch.maximum(state["max_air_height"], foot_height))
+    cleared_ground = (max_air_height - ground_height) > foot_height_threshold
+    reward = torch.sum((last_air_time - threshold) * first_contact * cleared_ground, dim=1)
+
+    state["ground_height"] = torch.where(in_contact, foot_height, ground_height)
+    state["max_air_height"] = torch.where(in_contact, foot_height, max_air_height)
+
+    reward *= torch.abs(env.command_manager.get_command(command_name)[:, 2]) > cmd_threshold
+    return reward * gait_level_tensor(env)
+
+
+def rotation_gait_status(
+    env,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg,
+    target_height: float = 0.05,
+    lin_vel_threshold: float = 0.5,
+    ang_vel_threshold: float = 0.05,
+):
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    asset: Articulation = env.scene[asset_cfg.name]
+
+    command = env.command_manager.get_command(command_name)
+    gate = (torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold) & (
+        torch.abs(command[:, 2]) > ang_vel_threshold
+    )
+
+    contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
+    height = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, 2]
+    # Sensor/asset order is fl, fr, hl, hr; groups are fl+hr and fr+hl.
+    group_a_contact = contact[:, [0, 3]]
+    group_b_contact = contact[:, [1, 2]]
+    mean_z_a = height[:, [0, 3]].mean(dim=1)
+    mean_z_b = height[:, [1, 2]].mean(dim=1)
+
+    pattern_a = group_a_contact.all(dim=1).float() * (mean_z_b - mean_z_a > target_height).float()
+    pattern_b = group_b_contact.all(dim=1).float() * (mean_z_a - mean_z_b > target_height).float()
+    reward = torch.maximum(pattern_a, pattern_b) * gate.float()
+    return reward * gait_level_tensor(env)
+
+
+class RotationGaitSymmetry(ManagerTermBase):
+    """M20 term: reward a 50/50 contact duty cycle for both diagonal wheel pairs."""
+
+    def __init__(self, cfg: RewTerm, env):
+        super().__init__(cfg, env)
+        self.contact_sensor: ContactSensor = env.scene.sensors[cfg.params["sensor_cfg"].name]
+        self.all_ids = list(cfg.params["sensor_cfg"].body_ids)
+        self.buffer_size = int(5.0 / env.step_dt)
+        self.contact_buffer = torch.zeros(env.num_envs, len(self.all_ids), self.buffer_size, device=env.device)
+        self.buffer_idx = 0
+        self.buffer_filled = False
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None):
+        if env_ids is None:
+            env_ids = slice(None)
+        self.contact_buffer[env_ids] = 0.0
+
+    def __call__(
+        self,
+        env,
+        command_name: str,
+        sensor_cfg: SceneEntityCfg,
+        target_duty: float,
+        std: float,
+        lin_vel_threshold: float,
+        ang_vel_threshold: float,
+    ):
+        in_contact = (
+            self.contact_sensor.data.current_contact_time.torch[:, self.all_ids] > 0.0
+        ).float()
+        self.contact_buffer[:, :, self.buffer_idx] = in_contact
+        self.buffer_idx = (self.buffer_idx + 1) % self.buffer_size
+        if not self.buffer_filled and self.buffer_idx == 0:
+            self.buffer_filled = True
+
+        command = env.command_manager.get_command(command_name)
+        gate = (torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold) & (
+            torch.abs(command[:, 2]) > ang_vel_threshold
+        )
+        duty_a = self.contact_buffer[:, [0, 3], :].mean(dim=(1, 2))
+        duty_b = self.contact_buffer[:, [1, 2], :].mean(dim=(1, 2))
+        reward = torch.exp(-torch.square(duty_a - target_duty) / std**2) * torch.exp(
+            -torch.square(duty_b - target_duty) / std**2
+        )
+        if not self.buffer_filled:
+            reward = reward * (self.buffer_idx / self.buffer_size)
+        return reward * gate.float() * gait_level_tensor(env)
+
+
+def _feet_slide(env, sensor_cfg: SceneEntityCfg, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    contacts = (
+        contact_sensor.data.net_forces_w_history.torch[:, :, sensor_cfg.body_ids, :].norm(dim=-1).max(dim=1)[0] > 1.0
+    )
+    asset: Articulation = env.scene[asset_cfg.name]
+    foot_vel = asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids, :] - asset.data.root_lin_vel_w.torch[:, None, :]
+    foot_vel_b = quat_apply_inverse(
+        asset.data.root_quat_w.torch[:, None, :].expand(-1, len(asset_cfg.body_ids), -1),
+        foot_vel,
+    )
+    lateral_speed = torch.sqrt(torch.sum(torch.square(foot_vel_b[:, :, :2]), dim=2))
+    return torch.sum(lateral_speed * contacts, dim=1)
+
+
+def feet_slide_ang_z_cmd(
+    env,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    cmd_lin_threshold: float = 0.1,
+    cmd_ang_threshold: float = 0.1,
+):
+    reward = _feet_slide(env, sensor_cfg, asset_cfg)
+    command = env.command_manager.get_command(command_name)
+    gate = (torch.linalg.norm(command[:, :2], dim=1) < cmd_lin_threshold) & (
+        torch.abs(command[:, 2]) > cmd_ang_threshold
+    )
+    return reward * gate.float() * gait_level_tensor(env)
+
+
+def contact_forces(env, threshold: float, sensor_cfg: SceneEntityCfg):
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    forces = contact_sensor.data.net_forces_w_history.torch[:, :, sensor_cfg.body_ids, :]
+    peak = forces.norm(dim=-1).max(dim=1)[0]
+    return torch.sum(torch.clamp(peak - threshold, min=0.0), dim=1)
+
+
+def undesired_contacts(env, threshold: float, sensor_cfg: SceneEntityCfg):
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    forces = contact_sensor.data.net_forces_w_history.torch[:, :, sensor_cfg.body_ids, :]
+    is_contact = forces.norm(dim=-1).max(dim=1)[0] > threshold
+    return torch.sum(is_contact, dim=1).float()
+
+
+def bad_orientation_penalty(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: RigidObject = env.scene[asset_cfg.name]
+    gravity = asset.data.projected_gravity_b.torch
+    bad = (gravity[:, 2] > 0.0) | (gravity[:, :2].abs() > 0.7).any(dim=-1)
+    return bad.float()
+
+
+def wheel_contact(env, sensor_cfg: SceneEntityCfg):
+    """+0.1..0.5 only on flat terrain: all four wheels on the ground."""
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
+    flat = _terrain_category(env) == 0
+    return in_contact.float().mean(dim=1) * flat.float()
+
+
+def feet_clearance(
+    env,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg,
+    target_height: float = 0.075,
+    forward_threshold: float = 0.1,
+):
+    """HIMLoco-style swing clearance, gated by the wheel's lateral speed.
+
+    ``lift`` is the wheel centre height above its nominal body-frame height (0.3805 m below the
+    base).  Only airborne wheels that are moving are penalized for not reaching ``target_height``.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    in_air = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] <= 0.0
+
+    offset = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, :] - asset.data.root_pos_w.torch[:, None, :]
+    offset_b = quat_apply_inverse(
+        asset.data.root_quat_w.torch[:, None, :].expand(-1, len(asset_cfg.body_ids), -1),
+        offset,
+    )
+    lift = -offset_b[:, :, 2] - (STAND_HEIGHT - WHEEL_RADIUS)
+    wheel_vel_w = asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids, :] - asset.data.root_lin_vel_w.torch[:, None, :]
+    wheel_vel_b = quat_apply_inverse(
+        asset.data.root_quat_w.torch[:, None, :].expand(-1, len(asset_cfg.body_ids), -1),
+        wheel_vel_w,
+    )
+    lateral_speed = torch.linalg.norm(wheel_vel_b[:, :, :2], dim=2)
+
+    missing = torch.clamp(target_height - lift, min=0.0)
+    command = env.command_manager.get_command(command_name)
+    gate = (command[:, 0] > forward_threshold) & (gait_level > 0.1)
+    return torch.sum(missing * lateral_speed * in_air.float(), dim=1) * gate.float()
+
+
+def feet_stumble(env, sensor_cfg: SceneEntityCfg):
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    forces = contact_sensor.data.net_forces_w.torch[:, sensor_cfg.body_ids, :]
+    forces_z = torch.abs(forces[:, :, 2])
+    forces_xy = torch.linalg.norm(forces[:, :, :2], dim=2)
+    hit_vertical = torch.any(forces_xy > 5.0 * forces_z, dim=1).float()
+    return hit_vertical * (gait_level > 0.1)
+
+
+def is_terminated(env) -> torch.Tensor:
+    return env.reset_terminated.float()
+
+
+# ------------------------------------------------------------------------------------------------
+# Terminations
+# ------------------------------------------------------------------------------------------------
+
+
+def _debounced(env, name: str, trigger: torch.Tensor, duration: float) -> torch.Tensor:
+    buffer = getattr(env, name, None)
+    if buffer is None:
+        buffer = torch.zeros(env.num_envs, device=env.device)
+        setattr(env, name, buffer)
+    buffer[env.episode_length_buf == 1] = 0.0
+    buffer = torch.where(trigger, buffer + env.step_dt, torch.zeros_like(buffer))
+    setattr(env, name, buffer)
+    return buffer > duration
+
+
+def bad_orientation(env, limit_angle: float = 0.7, debounce: float = 0.05, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: RigidObject = env.scene[asset_cfg.name]
+    gravity = asset.data.projected_gravity_b.torch
+    bad = (gravity[:, 2] > 0.0) | (gravity[:, :2].abs() > limit_angle).any(dim=-1)
+    return _debounced(env, "_reddog_bad_orientation_time", bad, debounce)
+
+
+def low_height(env, threshold: float = 0.18, debounce: float = 0.1, sensor_cfg: SceneEntityCfg = SceneEntityCfg("height_scanner_base")):
+    sensor: RayCaster = env.scene.sensors[sensor_cfg.name]
+    hits = sensor.data.ray_hits_w.torch[..., 2]
+    base_z = sensor.data.pos_w.torch[:, 2]
+    fallback = base_z - 0.4755
+    safe = torch.where(torch.isfinite(hits), hits, fallback.unsqueeze(1))
+    ground_z = safe.median(dim=1).values
+    return _debounced(env, "_reddog_low_height_time", (base_z - ground_z) < threshold, debounce)
+
+
+def base_contact(env, threshold: float = 0.15, sensor_cfg: SceneEntityCfg = SceneEntityCfg("contact_forces")):
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    base_id = getattr(env, "_reddog_base_body_id", None)
+    if base_id is None:
+        base_id = contact_sensor.find_sensors("base_link")[0][0]
+        env._reddog_base_body_id = base_id
+    return contact_sensor.data.current_contact_time.torch[:, base_id] > threshold
+
+
+def terrain_out_of_bounds(
+    env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"), distance_buffer: float = 3.0
+) -> torch.Tensor:
+    terrain_type = env.cfg.scene.terrain.terrain_type
+    if terrain_type == "plane":
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    terrain_cfg = env.scene.terrain.cfg.terrain_generator
+    width, length = terrain_cfg.size
+    map_width = terrain_cfg.num_rows * width + 2 * terrain_cfg.border_width
+    map_height = terrain_cfg.num_cols * length + 2 * terrain_cfg.border_width
+    asset: RigidObject = env.scene[asset_cfg.name]
+    x_out = torch.abs(asset.data.root_pos_w.torch[:, 0]) > 0.5 * map_width - distance_buffer
+    y_out = torch.abs(asset.data.root_pos_w.torch[:, 1]) > 0.5 * map_height - distance_buffer
+    return torch.logical_or(x_out, y_out)
+
+
+# ------------------------------------------------------------------------------------------------
+# Curriculum
+# ------------------------------------------------------------------------------------------------
+
+
+def terrain_levels_vel(env, env_ids, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """M20 terrain curriculum; also updates the global gait level."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    terrain = env.scene.terrain
+    # At env construction the curriculum runs before the first reset places the robot on its
+    # terrain tile, so a level update there would compare two different coordinate frames.
+    if env.common_step_counter == 0:
+        mean_level = terrain.terrain_levels.float().mean()
+        update_gait_level_from_terrain_mean(mean_level)
+        return mean_level
+    command = env.command_manager.get_command("base_velocity")
+    distance = torch.linalg.norm(asset.data.root_pos_w.torch[env_ids, :2] - env.scene.env_origins[env_ids, :2], dim=1)
+    move_up = distance > terrain.cfg.terrain_generator.size[0] / 2
+    move_down = distance < torch.linalg.norm(command[env_ids, :2], dim=1) * env.max_episode_length_s * 0.5
+    move_down *= ~move_up
+    terrain.update_env_origins(env_ids, move_up, move_down)
+    mean_level = terrain.terrain_levels.float().mean()
+    update_gait_level_from_terrain_mean(mean_level)
+    return mean_level
+
+
+def gait_level_curve(env, env_ids) -> torch.Tensor:
+    return torch.tensor(gait_level, device=env.device)
+
+
+# ------------------------------------------------------------------------------------------------
+# Events
+# ------------------------------------------------------------------------------------------------
+
+
+def push_robot(env, env_ids, velocity_range: tuple[float, float] = (0.5, 1.0), asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+    asset: Articulation = env.scene[asset_cfg.name]
+    velocity = asset.data.root_vel_w.torch[env_ids].clone()
+    n = velocity.shape[0]
+    magnitude = torch.empty(n, 2, device=env.device).uniform_(*velocity_range)
+    sign = torch.where(torch.rand(n, 2, device=env.device) < 0.5, -1.0, 1.0)
+    velocity[:, :2] += magnitude * sign
+    asset.write_root_velocity_to_sim_index(root_velocity=velocity, env_ids=env_ids)

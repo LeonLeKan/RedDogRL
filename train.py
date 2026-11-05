@@ -1,0 +1,155 @@
+# Copyright (c) 2026, redDog RL contributors.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Train redDog with HIM-59 PPO.
+
+Examples::
+
+    python train.py --task RedDog-Velocity-Rough-v0
+    python train.py --task RedDog-Velocity-Flat-v0 --num_envs 2048
+    python train.py --checkpoint logs/him_ppo/red_dog_him_rough/<run>/model_2000.pt
+"""
+
+import argparse
+import os
+import sys
+import time
+
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from isaaclab.app import add_launcher_args, launch_simulation
+
+import red_dog_utils as utils
+
+parser = argparse.ArgumentParser(description="Train the redDog HIM-59 policy.")
+utils.add_args(parser)
+add_launcher_args(parser)
+args_cli = parser.parse_args()
+
+
+def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
+    import gymnasium as gym
+    import torch
+
+    from him import HimActor, HimCritic, HimPPO, read_log_dir
+
+    torch.manual_seed(train_cfg.seed)
+    torch.cuda.manual_seed_all(train_cfg.seed)
+
+    env = gym.make(task_name, cfg=env_cfg).unwrapped
+    obs, _ = env.reset()
+    print(f"[INFO] policy obs: {obs['policy'].shape}, critic obs: {obs['critic'].shape}, actions: {env.action_manager.total_action_dim}")
+
+    actor = HimActor(
+        history_length=train_cfg.history_length,
+        frame_dim=train_cfg.frame_dim,
+        latent_dim=train_cfg.latent_dim,
+        encoder_hidden_dims=train_cfg.encoder_hidden_dims,
+        target_hidden_dims=train_cfg.target_hidden_dims,
+        actor_hidden_dims=train_cfg.actor_hidden_dims,
+        activation=train_cfg.activation,
+        init_noise_std=train_cfg.init_noise_std,
+        num_prototype=train_cfg.num_prototype,
+        temperature=train_cfg.temperature,
+        sinkhorn_eps=train_cfg.sinkhorn_eps,
+        sinkhorn_iters=train_cfg.sinkhorn_iters,
+        estimator_learning_rate=train_cfg.estimator_learning_rate,
+        estimator_max_grad_norm=train_cfg.estimator_max_grad_norm,
+    )
+    critic = HimCritic(
+        critic_obs_dim=obs["critic"].shape[1],
+        hidden_dims=train_cfg.critic_hidden_dims,
+        activation=train_cfg.activation,
+    )
+    ppo = HimPPO(actor, critic, train_cfg, device=env.device)
+
+    start_iteration = 0
+    if args_cli.checkpoint is not None:
+        checkpoint = utils.resolve_checkpoint(args_cli.checkpoint, train_cfg.experiment_name)
+        print(f"[INFO] loading checkpoint: {checkpoint}")
+        state = torch.load(checkpoint, map_location=env.device, weights_only=False)
+        ppo.load_state_dict(state)
+        start_iteration = int(state.get("iteration", -1)) + 1
+
+    writer = read_log_dir(log_dir)
+    os.makedirs(log_dir, exist_ok=True)
+    utils.dump_cfgs(env_cfg, train_cfg, log_dir)
+    utils.print_banner("training", task_name, env_cfg, train_cfg, log_dir)
+
+    obs, _ = env.reset()
+    for iteration in range(start_iteration, train_cfg.max_iterations):
+        start = time.time()
+        rollout_reward = torch.zeros(env.num_envs, device=env.device)
+        log_info = {}
+        for _ in range(train_cfg.num_steps_per_env):
+            actions = ppo.act(obs)
+            obs, rewards, terminated, time_outs, extras = env.step(actions)
+            has_reset = bool((terminated | time_outs).any())
+            next_obs = extras["final_obs"] if has_reset and "final_obs" in extras else obs
+            ppo.process_env_step(next_obs, rewards, terminated, time_outs)
+            rollout_reward += rewards
+            if has_reset and extras.get("log"):
+                log_info = extras["log"]
+        collect_time = time.time() - start
+
+        ppo.compute_returns(obs)
+        start = time.time()
+        losses = ppo.update()
+        learn_time = time.time() - start
+
+        mean_reward = rollout_reward.mean().item()
+        print(
+            f"[{iteration:05d}] reward/step {mean_reward:.4f} | "
+            f"value {losses['value_loss']:.4f} | surrogate {losses['surrogate_loss']:.4f} | "
+            f"entropy {losses['entropy']:.3f} | est {losses['estimation_loss']:.4f} | "
+            f"swap {losses['swap_loss']:.4f} | kl {losses['kl']:.4f} | "
+            f"grad {losses['grad_norm']:.2f} | skip {int(losses['skipped'])} | "
+            f"logstd {losses['log_std_min']:.2f}..{losses['log_std_max']:.2f} | "
+            f"lr {losses['learning_rate']:.2e} | collect {collect_time:.1f}s learn {learn_time:.1f}s"
+        )
+
+        if writer is not None:
+            writer.add_scalar("Train/mean_step_reward", mean_reward, iteration)
+            for key, value in losses.items():
+                writer.add_scalar(f"Loss/{key}", value, iteration)
+            # Per-step mean over ALL envs, in contrast to Episode_Reward/* which is only for
+            # the envs that happened to reset on the last step of this iteration.
+            term_rewards = env.reward_manager._step_reward.mean(dim=0)
+            for term_name, term_value in zip(env.reward_manager.active_terms, term_rewards):
+                writer.add_scalar(f"Step_Reward/{term_name}", term_value.item(), iteration)
+            for key, value in log_info.items():
+                if isinstance(value, torch.Tensor) and value.numel() == 1:
+                    value = value.item()
+                if isinstance(value, (int, float)):
+                    writer.add_scalar(key, value, iteration)
+
+        if iteration % train_cfg.save_interval == 0 or iteration == train_cfg.max_iterations - 1:
+            path = os.path.join(log_dir, f"model_{iteration}.pt")
+            torch.save({"iteration": iteration, **ppo.state_dict()}, path)
+
+    if writer is not None:
+        writer.close()
+    env.close()
+    print(f"[INFO] done: {log_dir}")
+
+
+if __name__ == "__main__":
+    args_cli.require_kit = True
+    with launch_simulation(None, args_cli):
+        import config.tasks  # noqa: F401
+
+        env_cfg, train_cfg = utils.load_cfgs(args_cli.task)
+        utils.apply_cli(env_cfg, train_cfg, args_cli)
+        if args_cli.max_iterations is not None:
+            train_cfg.max_iterations = args_cli.max_iterations
+        env_cfg.seed = train_cfg.seed
+
+        if args_cli.checkpoint is not None:
+            checkpoint = utils.resolve_checkpoint(args_cli.checkpoint, train_cfg.experiment_name)
+            log_dir = os.path.dirname(os.path.abspath(checkpoint))
+        else:
+            log_dir = utils.run_dir(train_cfg.experiment_name, args_cli.run_name)
+
+        main(args_cli.task, env_cfg, train_cfg, log_dir)

@@ -1,0 +1,316 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mujoco model="redDog scene">
+  <include file="redDog.xml"/>
+
+  <statistic center="0 0 0.1" extent="0.8"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="-130" elevation="-20"/>
+  </visual>
+
+<asset>
+
+  <!-- 2 纹理 / 材料 -->
+  <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+  <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3" markrgb="0.8 0.8 0.8" width="300" height="300"/>
+  <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
+
+  <texture type="2d" name="rough_tex" builtin="checker" rgb1="0.7 0.7 0.7" rgb2="0.3 0.3 0.3" width="100" height="100"/>
+  <material name="rough_mat" texture="rough_tex" texrepeat="10 10"/>
+  <material name="slope_mat" rgba="0.45 0.30 0.18 1"/>
+</asset>
+
+  <worldbody>
+    <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" pos="0 0 0" size="100 100 0.125" type="plane" material="groundplane" condim="3"
+          friction="1 0.01 0.01" group="0"/>
+
+
+
+<!-- 15m -->
+<!-- <geom pos="2.15 0 0.075" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="2.45 0 0.225" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="2.75 0 0.375" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.05 0 0.525" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.35 0 0.675" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.65 0 0.825" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.95 0 0.975" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="4.25 0 1.125" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="4.55 0 1.275" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="4.85 0 1.425" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+
+<geom pos="5.6 0 1.425" type="box" size="0.6 2 0.075" quat="1 0 0 0"/>
+
+<geom pos="6.35 0 1.425" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="6.65 0 1.275" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="6.95 0 1.125" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="7.25 0 0.975" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="7.55 0 0.825" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="7.85 0 0.675" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="8.15 0 0.525" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="8.45 0 0.375" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="8.75 0 0.225" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="9.05 0 0.075" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+
+10cm 台阶场景 (y=-5 侧, 每级高 0.1m, 10 级上 + 平台 + 10 级下)
+<geom pos="2.15 -5 0.05" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="2.45 -5 0.15" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="2.75 -5 0.25" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.05 -5 0.35" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.35 -5 0.45" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.65 -5 0.55" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.95 -5 0.65" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="4.25 -5 0.75" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="4.55 -5 0.85" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="4.85 -5 0.95" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+
+<geom pos="5.6 -5 0.95" type="box" size="0.6 2 0.05" quat="1 0 0 0"/>
+
+<geom pos="6.35 -5 0.95" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="6.65 -5 0.85" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="6.95 -5 0.75" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="7.25 -5 0.65" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="7.55 -5 0.55" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="7.85 -5 0.45" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="8.15 -5 0.35" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="8.45 -5 0.25" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="8.75 -5 0.15" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="9.05 -5 0.05" type="box" size="0.15 2 0.05" quat="1 0 0 0"/> -->
+
+
+
+<!-- 1~10 级上台阶（每级高 0.17 m，总高 1.7 m）
+<geom pos="2.15 0 0.085" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="2.45 0 0.255" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="2.75 0 0.425" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="3.05 0 0.595" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="3.35 0 0.765" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="3.65 0 0.935" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="3.95 0 1.105" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="4.25 0 1.275" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="4.55 0 1.445" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="4.85 0 1.615" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+
+<geom pos="5.6 0 1.615" type="box" size="0.6 2 0.085" quat="1 0 0 0"/>
+
+<geom pos="6.35 0 1.615" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="6.65 0 1.445" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="6.95 0 1.275" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="7.25 0 1.105" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="7.55 0 0.935" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="7.85 0 0.765" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="8.15 0 0.595" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="8.45 0 0.425" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="8.75 0 0.255" type="box" size="0.15 2 0.085" quat="1 0 0 0"/>
+<geom pos="9.05 0 0.085" type="box" size="0.15 2 0.085" quat="1 0 0 0"/> -->
+
+
+
+
+
+
+
+
+
+
+
+
+<!-- Stair scenes: 20 / 17.5 / 15 / 12.5 / 10 cm, 10 steps up + platform + 10 steps down -->
+<!-- 20cm stair scene (y=0, step height 0.200 m) -->
+<geom pos="2.15 0 0.1000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="2.45 0 0.3000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="2.75 0 0.5000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="3.05 0 0.7000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="3.35 0 0.9000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="3.65 0 1.1000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="3.95 0 1.3000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="4.25 0 1.5000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="4.55 0 1.7000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="4.85 0 1.9000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+
+<geom pos="5.6 0 1.9000" type="box" size="0.6 2 0.1" quat="1 0 0 0"/>
+
+<geom pos="6.35 0 1.9000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="6.65 0 1.7000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="6.95 0 1.5000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="7.25 0 1.3000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="7.55 0 1.1000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="7.85 0 0.9000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="8.15 0 0.7000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="8.45 0 0.5000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="8.75 0 0.3000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+<geom pos="9.05 0 0.1000" type="box" size="0.15 2 0.1" quat="1 0 0 0"/>
+
+<!-- 17.5cm stair scene (y=-5, step height 0.175 m) -->
+<geom pos="2.15 -5 0.0875" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="2.45 -5 0.2625" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="2.75 -5 0.4375" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="3.05 -5 0.6125" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="3.35 -5 0.7875" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="3.65 -5 0.9625" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="3.95 -5 1.1375" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="4.25 -5 1.3125" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="4.55 -5 1.4875" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="4.85 -5 1.6625" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+
+<geom pos="5.6 -5 1.6625" type="box" size="0.6 2 0.0875" quat="1 0 0 0"/>
+
+<geom pos="6.35 -5 1.6625" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="6.65 -5 1.4875" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="6.95 -5 1.3125" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="7.25 -5 1.1375" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="7.55 -5 0.9625" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="7.85 -5 0.7875" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="8.15 -5 0.6125" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="8.45 -5 0.4375" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="8.75 -5 0.2625" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+<geom pos="9.05 -5 0.0875" type="box" size="0.15 2 0.0875" quat="1 0 0 0"/>
+
+<!-- 15cm stair scene (y=-10, step height 0.150 m) -->
+<geom pos="2.15 -10 0.0750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="2.45 -10 0.2250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="2.75 -10 0.3750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.05 -10 0.5250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.35 -10 0.6750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.65 -10 0.8250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="3.95 -10 0.9750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="4.25 -10 1.1250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="4.55 -10 1.2750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="4.85 -10 1.4250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+
+<geom pos="5.6 -10 1.4250" type="box" size="0.6 2 0.075" quat="1 0 0 0"/>
+
+<geom pos="6.35 -10 1.4250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="6.65 -10 1.2750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="6.95 -10 1.1250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="7.25 -10 0.9750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="7.55 -10 0.8250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="7.85 -10 0.6750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="8.15 -10 0.5250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="8.45 -10 0.3750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="8.75 -10 0.2250" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+<geom pos="9.05 -10 0.0750" type="box" size="0.15 2 0.075" quat="1 0 0 0"/>
+
+<!-- 12.5cm stair scene (y=-15, step height 0.125 m) -->
+<geom pos="2.15 -15 0.0625" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="2.45 -15 0.1875" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="2.75 -15 0.3125" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="3.05 -15 0.4375" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="3.35 -15 0.5625" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="3.65 -15 0.6875" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="3.95 -15 0.8125" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="4.25 -15 0.9375" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="4.55 -15 1.0625" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="4.85 -15 1.1875" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+
+<geom pos="5.6 -15 1.1875" type="box" size="0.6 2 0.0625" quat="1 0 0 0"/>
+
+<geom pos="6.35 -15 1.1875" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="6.65 -15 1.0625" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="6.95 -15 0.9375" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="7.25 -15 0.8125" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="7.55 -15 0.6875" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="7.85 -15 0.5625" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="8.15 -15 0.4375" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="8.45 -15 0.3125" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="8.75 -15 0.1875" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+<geom pos="9.05 -15 0.0625" type="box" size="0.15 2 0.0625" quat="1 0 0 0"/>
+
+<!-- 10cm stair scene (y=-20, step height 0.100 m) -->
+<geom pos="2.15 -20 0.0500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="2.45 -20 0.1500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="2.75 -20 0.2500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.05 -20 0.3500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.35 -20 0.4500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.65 -20 0.5500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="3.95 -20 0.6500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="4.25 -20 0.7500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="4.55 -20 0.8500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="4.85 -20 0.9500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+
+<geom pos="5.6 -20 0.9500" type="box" size="0.6 2 0.05" quat="1 0 0 0"/>
+
+<geom pos="6.35 -20 0.9500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="6.65 -20 0.8500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="6.95 -20 0.7500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="7.25 -20 0.6500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="7.55 -20 0.5500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="7.85 -20 0.4500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="8.15 -20 0.3500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="8.45 -20 0.2500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="8.75 -20 0.1500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+<geom pos="9.05 -20 0.0500" type="box" size="0.15 2 0.05" quat="1 0 0 0"/>
+
+
+<body name="box25" pos="-5  5  0.125">
+      <geom name="g25" type="box" size="0.5 0.5 0.125" rgba="0.8 0.2 0.2 1"/>
+    </body>
+
+    <!-- 箱体 2：高 0.30 m -->
+    <body name="box30" pos="-2  5  0.15">
+      <geom name="g30" type="box" size="0.5 0.5 0.15" rgba="0.2 0.8 0.2 1"/>
+    </body>
+
+    <!-- 箱体 3：高 0.35 m -->
+    <body name="box35" pos="1  5  0.175">
+      <geom name="g35" type="box" size="0.5 0.5 0.175" rgba="0.2 0.2 0.8 1"/>
+    </body>
+
+    <!-- 箱体 4：高 0.40 m -->
+    <body name="box40" pos=" 4  5  0.2">
+      <geom name="g40" type="box" size="0.5 0.5 0.2" rgba="0.8 0.8 0.2 1"/>
+    </body>
+
+    <!-- 箱体 5：高 0.45 m -->
+    <body name="box45" pos=" 7  5  0.225">
+      <geom name="g45" type="box" size="1 1 0.225" rgba="0.8 0.2 0.8 1"/>
+    </body>
+
+    <!-- 箱体 5：高 0.45 m -->
+    <body name="box50" pos=" -5  0  0.25">
+      <geom name="g50" type="box" size="1 1 0.25" rgba="1.0 0.2 0.8 1"/>
+    </body>
+
+
+        <!-- 箱体 5：高 0.45 m -->
+    <body name="box55" pos=" -10  0  0.275">
+      <geom name="g55" type="box" size="1 1 0.275" rgba="1.0 0.2 0.8 1"/>
+    </body>
+
+    <!-- 独立斜坡测试带（y=9，和现有地形保持间隔）
+         12 度上坡 -> 平台 -> 12 度下坡；斜坡端点不相互接触。 -->
+    <geom name="slope_up_12deg" type="box" pos="1.5 9 0.4093"
+          size="1.5 1.4 0.1" quat="0.994522 0 -0.104528 0" material="slope_mat"/>
+    <geom name="slope_platform" type="box" pos="4.0 9 0.72"
+          size="0.55 1.4 0.1" material="slope_mat"/>
+    <geom name="slope_down_12deg" type="box" pos="6.5 9 0.4093"
+          size="1.5 1.4 0.1" quat="0.994522 0 0.104528 0" material="slope_mat"/>
+
+    <!-- 独立崎岖地形（y=13.2~15.8）；岩石之间留有空隙，避免几何体重叠。 -->
+    <geom name="rough_rock_01" type="cylinder" pos="-4.5 13.2 0.16" size="0.35 0.16" material="rough_mat"/>
+    <geom name="rough_rock_02" type="cylinder" pos="-2.8 13.2 0.22" size="0.25 0.22" material="rough_mat"/>
+    <geom name="rough_rock_03" type="cylinder" pos="-1.0 13.2 0.19" size="0.40 0.19" material="rough_mat"/>
+    <geom name="rough_rock_04" type="cylinder" pos="0.9 13.2 0.14" size="0.28 0.14" material="rough_mat"/>
+    <geom name="rough_rock_05" type="cylinder" pos="2.7 13.2 0.24" size="0.36 0.24" material="rough_mat"/>
+    <geom name="rough_rock_06" type="cylinder" pos="4.5 13.2 0.17" size="0.25 0.17" material="rough_mat"/>
+    <geom name="rough_rock_07" type="cylinder" pos="6.2 13.2 0.21" size="0.35 0.21" material="rough_mat"/>
+
+    <geom name="rough_rock_08" type="cylinder" pos="-3.8 14.5 0.20" size="0.28 0.20" material="rough_mat"/>
+    <geom name="rough_rock_09" type="cylinder" pos="-2.0 14.5 0.15" size="0.38 0.15" material="rough_mat"/>
+    <geom name="rough_rock_10" type="cylinder" pos="-0.2 14.5 0.24" size="0.25 0.24" material="rough_mat"/>
+    <geom name="rough_rock_11" type="cylinder" pos="1.6 14.5 0.18" size="0.35 0.18" material="rough_mat"/>
+    <geom name="rough_rock_12" type="cylinder" pos="3.5 14.5 0.22" size="0.28 0.22" material="rough_mat"/>
+    <geom name="rough_rock_13" type="cylinder" pos="5.3 14.5 0.16" size="0.40 0.16" material="rough_mat"/>
+    <geom name="rough_rock_14" type="cylinder" pos="7.0 14.5 0.20" size="0.28 0.20" material="rough_mat"/>
+
+    <geom name="rough_rock_15" type="cylinder" pos="-4.5 15.8 0.18" size="0.32 0.18" material="rough_mat"/>
+    <geom name="rough_rock_16" type="cylinder" pos="-2.5 15.8 0.14" size="0.27 0.14" material="rough_mat"/>
+    <geom name="rough_rock_17" type="cylinder" pos="-0.8 15.8 0.23" size="0.38 0.23" material="rough_mat"/>
+    <geom name="rough_rock_18" type="cylinder" pos="1.0 15.8 0.15" size="0.25 0.15" material="rough_mat"/>
+    <geom name="rough_rock_19" type="cylinder" pos="2.8 15.8 0.20" size="0.35 0.20" material="rough_mat"/>
+    <geom name="rough_rock_20" type="cylinder" pos="4.8 15.8 0.17" size="0.30 0.17" material="rough_mat"/>
+    <geom name="rough_rock_21" type="cylinder" pos="6.6 15.8 0.13" size="0.25 0.13" material="rough_mat"/>
+  </worldbody>
+</mujoco>

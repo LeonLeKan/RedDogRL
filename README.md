@@ -1,0 +1,106 @@
+# redDog RL（IsaacLab 3.0）
+
+训练 redDog 的 HIM-59 策略。设计以 [design.md](docs/design.md) 为准，参数速查见
+[parameter-lock.md](docs/parameter-lock.md)。文档里没有写死、但代码必须选一个值的点，
+集中在 [implementation-notes.md](docs/implementation-notes.md)。
+
+## 文件
+
+```
+train.py                 HIM-59 PPO 训练
+play.py                  加载 checkpoint 做确定性推理
+export_onnx.py           encoder + actor 导出为 354 -> 16 ONNX
+check_pose.py            单机器人初始姿态检查（不写测试代码，只保留这个脚本）
+him.py                   HIMEstimator / HimActor / HimCritic / HimPPO
+red_dog_utils.py         CLI、配置加载、日志目录、checkpoint 解析
+config/
+  red_dog_cfg.py         URDF、K204 默认姿态、执行器、动作 scale
+  tasks/velocity/
+    env_cfg.py           场景、地形、观测、奖励、终止、事件、课程
+    mdp.py               动作项、K204 59 帧观测、奖励/终止/课程函数
+    commands.py          heading 指令 + 七类指令桶 + 地形限速
+    ppo_cfg.py           24-step PPO / HIM-59 训练参数
+```
+
+## 运行环境
+
+使用 IsaacLab 3.0 的 Python（本机）：
+
+```bash
+/home/lekan/RLProjects/IsaacLab/env_isaaclab/bin/python train.py --task RedDog-Velocity-Flat-v0
+```
+
+也可以先激活对应环境，再使用 `python`。默认 headless；GUI 检查姿态用 `--viz kit`。
+
+## 训练
+
+```bash
+# P1：平地，2 m/s + 0.2 rad/s
+python train.py --task RedDog-Velocity-Flat-v0
+
+# P2：平地 + 台阶 0.05-0.10 m
+python train.py --task RedDog-Velocity-Rough-v0
+
+# 小规模冒烟
+python train.py --task RedDog-Velocity-Flat-v0 --num_envs 64 --max_iterations 20
+
+# 续训
+python train.py --task RedDog-Velocity-Flat-v0 --checkpoint logs/him_ppo/red_dog_him_flat/<run>/model_500.pt
+```
+
+默认 4096 env、20 s episode、24 steps/env、50 Hz。显存不足时先降 `--num_envs`。
+日志和 checkpoint 在 `logs/him_ppo/<experiment_name>/<timestamp>/`。
+TensorBoard 里 `Episode_Reward/*` 只统计“当前这一步刚好 reset”的 env，样本很稀疏；
+`Step_Reward/*` 是全部 env 的每步加权均值，检查某个奖励项是否真的为 0 时看这个。
+
+## 检查默认姿态
+
+```bash
+# 静态 K204 姿态（不跑物理）
+python check_pose.py --viz kit
+
+# 零动作保持 100 个控制步，观察 PD 静差、站高、四轮接触力
+python check_pose.py --viz kit --settle 100
+```
+
+脚本会禁用随机化，只保留 `reset_scene_to_default`，因此打印的 default pose 就是
+`config/red_dog_cfg.py` 里的 K204 内收姿态。
+
+## 回放与导出
+
+```bash
+# 确定性策略回放（默认 1 个环境，相机跟随机器人）
+python play.py --task RedDog-Velocity-Flat-v0 --viz kit --checkpoint logs/him_ppo/red_dog_him_flat/<run>/model_1000.pt
+
+# 机器人上方：橙色箭头 = 指令 (vx, vy)，蓝色箭头 = 实际 (vx, vy)
+# 长度 0.55 m/(m/s)，限制 0.18–1.10 m；--num_envs N 增加环境，--no_follow 固定相机
+
+# 手动控制速度指令和地形（先点击 Viewport 获取键盘焦点）
+python play.py --task RedDog-Velocity-Rough-v0 --viz kit --manual \
+    --checkpoint logs/him_ppo/red_dog_him_rough/<run>/model_13600.pt
+#   W/S: vx ±0.2   A/D: vy ±0.1   Q/E: 航向目标 ±0.2 rad   SPACE: 停车并保持当前航向
+#   1 flat  2 stairs_up  3 stairs_down  4 boxes  5 rough  6 slopes
+#   UP/DOWN: 地形难度等级   R: 原地重置
+# 也可直接给初始值，进入后仍可用键盘调：
+#   --manual --cmd_vx 1.0 --terrain rough --terrain_level 2
+# 地形切换只移动 env 0；Flat 任务没有 terrain generator，地形参数会被忽略。
+
+# ONNX：输入 [batch, 354]，输出 [batch, 16]
+python export_onnx.py --task RedDog-Velocity-Flat-v0 \
+    --checkpoint logs/him_ppo/red_dog_him_flat/<run>/model_1000.pt \
+    --output exported/redDog_him59.onnx
+```
+
+导出的图只含 encoder（354→128→64→19）+ L2 normalize + actor（78→512→256→128→16）；
+target encoder 和 prototype 只在训练时使用。
+
+## 和 K204 对齐的关键点
+
+- 默认姿态：`0, ∓0.8, ∓1.4, 0`，站高 0.4755 m。
+- 16 维动作，按每腿 `hipx, hipy, knee, wheel`；scale `0.125/0.25/0.25/5.0`；clip ±100。
+- 59 维帧 × 6，**newest 在 head**；观测顺序 cmd 3 → phase 2 → omega 3 → gravity 3 →
+  q16（轮位置置 0）→ dq16 → last action 16。
+- 指令缩放 `(2, 2, 1.0)`，omega `0.25`，dq `0.05`；heading 模式，stiffness 1.0，clamp ±1。
+- 横移：纯横移 10%，组合桶同时给 vx+vy；vy 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s，
+  组合桶 `vx≥1.0` 时 `vy=0`（HIMLoco 规则）。
+- 执行器 80/2/0.6，76.4/12.57，21.6/79.3；50 Hz，phase 0.5 s。

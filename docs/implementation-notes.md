@@ -1,0 +1,81 @@
+# 实现说明与设计核对
+
+本文记录两件事：
+
+1. `docs/design.md` 没有写死、但代码必须选一个值的点；
+2. 代码逐项对照设计文档的结果，以及明确留到后续的项。
+
+设计本身仍以 [design.md](design.md) 为准，本文不改变任何设计决策。
+
+---
+
+## 1. 文档留白处的实现选择
+
+| 项 | 文档 | 代码选择 | 原因 |
+| --- | --- | --- | --- |
+| 横向速度 `vy` | §4.3 现在定义：纯横移 10%，组合桶同时给 vx+vy | 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s；组合桶 `vx≥1.0` 时 `vy=0` | 参考 M20 的 normal bucket（56% 同时采样 vx/vy）和 HIMLoco 的 `|vx|≥1.0` 零 vy 规则；横移上限约为 M20/HIMLoco（±1.0）的 1/3–2/5 |
+| 动作延迟 | §2.3/§4.6 写 `max_delay=1`，同时写“0–20 ms” | `DelayedPDActuatorCfg(min_delay=0, max_delay=1)` | IsaacLab 的 delay 单位是物理步（0.005 s），`max_delay=1` 实为 0–5 ms。选字面配置，是因为 delay buffer 初值为 0，若 `max_delay=4` 每次 reset 会让腿先向零位伸一下（实测基座抬高约 7 cm 后回落）；0–5 ms 的瞬态只有约 5 mm |
+| critic 的 53 维 | §3.2 只给总数 243 = 53 + 3 + 187 | `[ang_vel 3, gravity 3, command 3, 12 腿 q, 16 dq, 16 last_action]` = 53，再接真实 `base_lin_vel 3` 和 `height_scan 187` | 轮子绝对角度恒为 0，M20 的 16 维 q 里 4 个轮位置没有信息；用 12 维腿 q 保持 53 的总数，且速度在 `[53:56]` 供 HIM 目标使用 |
+| 前向 clearance | §4.4 只写“轮心高度目标 0.05–0.10，横向速度门控，-0.01” | 摆动轮相对机身标称高度（`0.4755 - 0.095`）的抬升不足 0.075 m 时，按轮子相对机身的横向速度加权；仅在轮子离地、前进命令 > 0.1、`gait_level > 0.1` 时生效 | 直接照搬 HIMLoco 的 `height_error × foot_lateral_vel` 结构；用“抬升”而不是绝对高度，避免平地/台阶基准不同 |
+| 初始根位姿 | §4.1 只给“出生高度 0.4755 + 2–5 mm” | x/y ±0.2 m，z +2–5 mm，roll/pitch ±0.3 rad，yaw ±π，速度 x/y ±0.2、roll/pitch ±0.05 | 台阶中心平台 1.5 m 宽（±0.75 m），轮心相对 root 最远约 0.30 m；±0.5 m 在 9 级台阶会把轮子放到第一级台阶内部（实测右前轮卡死并导致长期抬轮），±0.2 m 留出轮宽余量；roll/pitch 取 M20 的值 |
+| `gait_level` 缩放哪些项 | §4.7 写“缩放 air-time/rotation/feet_slide” | 只缩放 `feet_air_time_ang_z_M20`、`rotation_gait_status`、`rotation_gait_symmetry`、`feet_slide_ang_z_cmd` | 严格按 §4.7；M20 还缩放 action_rate/torque/contact 等，但文档没有列，代码不扩大 |
+| 平地任务的 `gait_level` | §4.7 “平地≈0” | 平地任务没有地形课程，`gait_level` 恒为 0 | 平地不需要“强制迈步”；旋转靠 `track_ang` 和轮差速，不依赖 rotation gait |
+| `base_height` 的台阶处理 | §4.4 “台阶上地形相对/关闭” | 始终使用 3×3 小 scanner 的地形相对高度，deadband 0.04 | 地形相对比按任务切换更连续；deadband 保证 3 cm 左右的 PD 静差不受罚 |
+| 终止去抖 | §4.5 “加 0.05–0.1 s 去抖” | bad_orientation 0.05 s，low_height 0.1 s，base_contact 直接用 contact sensor 的 `current_contact_time > 0.15 s` | contact sensor 已经维护连续接触时间，不需要再加一层缓冲 |
+| terminal target | §3.2 “reset 时不能拿新 episode 的帧” | 打开 `compute_final_obs=True`，训练循环在 `(terminated \| time_outs).any()` 时用 `extras["final_obs"]` 作为 `o_{t+1}` | IsaacLab 3.0 的 same-step autoreset 会在返回前 reset；`final_obs` 是 `_reset_idx` 之前的末状态。非终止 env 的 final_obs 与返回 obs 在 target 用到的维度上相同 |
+| 观测噪声 | 文档没有写 | 不加噪声 | K204 runner 不加噪声；先保持部署一致 |
+| 恢复训练 | 文档没有写 | 只恢复 actor/critic/优化器和 iteration；不恢复地形等级/gait_level | 保持实现简单；续训时地形从 `max_init_terrain_level=0–2` 重新开始，已在 README 说明 |
+
+---
+
+## 2. 逐项对照
+
+| design.md | 要求 | 代码 | 状态 |
+| --- | --- | --- | --- |
+| §1.1 | 16 DOF、41.12 kg、轮 0.095/0.054、K204 76.4/12.57、21.6/79.3 | `config/red_dog_cfg.py` | 一致；URDF 的 130/14.66 不作为训练限幅 |
+| §1.2 | K204 内收姿态，站高 0.4755 | `config/red_dog_cfg.py`、`check_pose.py` | 一致；实测静态 0.4755，关节与目标逐项相等 |
+| §1.4 | 轮轴 fl/hl -y、fr/hr +y；左右镜像 `q_left=-q_right` | URDF；`K204Action` 不做符号变换 | 一致；动作顺序 fl→fr→hl→hr，每腿 hipx/hipy/knee/wheel |
+| §2.1 | 59 维帧、6 帧 newest-first、轮位置 0 | `mdp.k204_obs` | 一致；实测帧与独立构造的参考逐位相等 |
+| §2.2 | 16 动作、scale 0.125/0.25/0.25/5、clip 100、每腿 4 维 | `mdp.K204Action` | 一致；自定义 action term 避免了内置 12+4 分组顺序 |
+| §2.3 | kp/kd 80/2/0.6、effort/vel 76.4/12.57、轮 21.6/79.3、delay、friction 0、soft limit 0.9 | `config/red_dog_cfg.py` | 一致；delay 见 §1 说明 |
+| §2.4 | heading、stiffness 1.0、clamp ±1、all envs | `commands.py` | 一致；`vy=0` 见 §1 |
+| §2.5 | HIM 354→128→64→19，actor 78→512→256→128→16 | `him.py` | 一致；ONNX 图内 7 个 Gemm（3 encoder + 4 actor） |
+| §3.1 | target 59→128→64→16；critic 243 | `him.py` | 一致 |
+| §3.2 | 速度 MSE、swap、Sinkhorn 32/3.0/0.05×3、PPO 24/5/4/1e-3/0.01/0.003、estimator Adam 1e-3/clip 10 | `him.py`、`ppo_cfg.py` | 一致 |
+| §3.3 | ONNX 只含 encoder+actor | `export_onnx.py` | 一致 |
+| §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
+| §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.10/0.30；max_init 0–2；curriculum | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10，归一化后落在文档区间 |
+| §4.3 | 七类桶 10/15/15/20/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，vx≥1.0 时 vy=0 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；参考 M20/HIMLoco 的 vx+vy 同时采样 |
+| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 权重逐项一致；`joint_mirror` 未实现（文档要求去掉） |
+| §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
+| §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
+| §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 一致；构造阶段首次 reset 不更新等级，避免坐标系未对齐时误加一级 |
+| §5 | 验收指标 | 未写进代码 | 属于评估阶段，用 `play.py`/评估脚本完成 |
+| §6 | P0–P4 | 代码覆盖 P0 接口、P1/P2 训练；P3 还缺第二阶段 DR | 见 §3 |
+| §7.1 | 部署逐项一致 | 见 README 的“和 K204 对齐的关键点” | 一致 |
+| §7.2 | ONNX [batch,354]→[batch,16] | `export_onnx.py` | 一致；opset 17，dynamo=False |
+
+---
+
+## 3. 明确留到后续的项
+
+1. **2 m/s warmup**：§4.3 标为可选，未实现。如果 2 m/s 初期不稳，再加 300–500 iter 的 vx 上限。
+2. **HIMLoco 的 20% 高速环境保留**：§4.7 标为备选、默认不用，未实现。
+3. **第二阶段 DR**：motor strength 0.9–1.1、kp/kd 0.9–1.1。当前 `randomize_actuator_gains` 已覆盖 0.85–1.15 的增益随机化；第二阶段的窄幅 0.9–1.1 和 motor strength 留到 P3。
+4. **地形等级/gait_level 的 checkpoint 持久化**：当前恢复训练只恢复网络和优化器；地形重新从 0–2 开始。
+5. **15 cm / 1.0 m/s**：按用户要求不作为当前验收，代码里的台阶参数是 0.05–0.10 m。
+6. **评估脚本**：验收表（20 s 均值、p95、失败率）需要单独写评估脚本；`play.py` 只打印粗略均值。
+
+---
+
+## 4. 已做的检查（未提交测试代码）
+
+- `python -m py_compile` 全部文件通过。
+- 平地/粗糙地形各跑过 `train.py --num_envs 2 --max_iterations 1`，env 创建、观测 354/243、动作 16、PPO 更新、checkpoint 保存通过。
+- `check_pose.py --settle 100`：初始站高 0.4755、16 关节等于 K204 默认值、四轮接触力约 100 N。
+- 独立构造 59 维参考帧与 `obs["policy"][:59]` 对比：max diff 0。
+- 历史：reset 时 6 帧全部等于当前帧；之后 newest-first 平移；episode 超时后 `final_obs` 与返回 obs 不同。
+- 轮向：左侧 fl/hl 负、右侧 fr/hr 正给目标，机器人沿 +x 前进（约 0.5 m/s，对应 5 rad/s × 0.095 m）。
+- 指令采样（600 个样本）：纯横移约 10%，组合桶 vx+vy 同时非零；flat 的 |vy| ≤ 0.4、stairs ≤ 0.2、rough ≤ 0.3；组合桶 vx≥1.0 的样本 vy=0；无超上限样本。
+- 9 级台阶出生位姿：x/y ±0.5 m 时轮心最远可到平台边缘外（平台半宽 0.75 m），轮子会嵌进第一级台阶；改为 ±0.2 m 后实测四轮 |x|,|y| ≤ 0.38 m，均在中心平台内。
+- ONNX：导出图 IO 为 `[batch,354]→[batch,16]`；ONNXRuntime 与 torch 前向 max diff ≈ 1.5e-7。

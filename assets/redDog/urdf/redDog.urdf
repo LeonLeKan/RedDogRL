@@ -1,0 +1,936 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This URDF was automatically created by SolidWorks to URDF Exporter! Originally created by Stephen Brawner (brawner@gmail.com) 
+     Commit Version: 1.6.0-4-g7f85cfe  Build Version: 1.6.7995.38578
+     For more information, please see http://wiki.ros.org/sw_urdf_exporter -->
+<robot
+  name="redDog">
+  <link
+    name="base_link">
+    <inertial>
+      <origin
+        xyz="0.000430 0.017242 0.002512"
+        rpy="0 0 0" />
+      <mass
+        value="18.957149" />
+      <inertia
+        ixx="0.161061"
+        ixy="0.000877"
+        ixz="-0.007527"
+        iyy="0.685393"
+        iyz="-0.001273"
+        izz="0.768941" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/base_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+            <box size="0.80 0.12 0.17"/>
+        </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0 0.076 0" rpy="0 1.57079632 0"/>
+        <geometry>
+            <cylinder length="0.76" radius="0.085"/>
+        </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0 -0.076 0" rpy="0 1.57079632 0"/>
+        <geometry>
+            <cylinder length="0.76" radius="0.085"/>
+        </geometry>
+    </collision>
+  </link>
+    <link
+    name="fl_hipx">
+    <inertial>
+      <origin
+        xyz="0.092472 0.049818 -0.000115"
+        rpy="0 0 0" />
+      <mass
+        value="1.421394" />
+      <inertia
+        ixx="0.002730"
+        ixy="-0.000243"
+        ixz="0.000000"
+        iyy="0.003117"
+        iyz="-0.000008"
+        izz="0.003080" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fl_hipx.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+       <origin xyz="0.095 0.105 0" rpy="1.57079632 0 0"/>
+          <geometry>
+             <cylinder length="0.04" radius="0.062"/>
+          </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fl_hipx_joint"
+    type="revolute">
+    <origin
+      xyz="0.2241 0.09 0"
+      rpy="0 0 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="fl_hipx" />
+    <axis
+      xyz="1 0 0" />
+    <limit
+      lower="-0.34"
+      upper="0.34"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+    <link
+    name="fl_hipy">
+    <inertial>
+      <origin
+        xyz="0.000059 0.048637 -0.180968"
+        rpy="0 0 0" />
+      <mass
+        value="1.742318" />
+      <inertia
+        ixx="0.024841"
+        ixy="-0.000004"
+        ixz="0.000007"
+        iyy="0.026181"
+        iyz="-0.001843"
+        izz="0.002936" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fl_hipy.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.06 -0.245" rpy="1.57079632 0 0"/>
+       <geometry>
+          <cylinder length="0.08" radius="0.064"/>
+       </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fl_hipy_joint"
+    type="revolute">
+    <origin
+      xyz="0.0959 0.0671 0"
+      rpy="0 0 0" />
+    <parent
+      link="fl_hipx" />
+    <child
+      link="fl_hipy" />
+    <axis
+      xyz="0 -1 0" />
+    <limit
+      lower="-1.65"
+      upper="1.65"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+    <link
+    name="fl_knee">
+    <inertial>
+      <origin
+        xyz="0.000000 -0.030679 -0.170296"
+        rpy="0 0 0" />
+      <mass
+        value="1.252184" />
+      <inertia
+        ixx="0.015551"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.016053"
+        iyz="0.000788"
+        izz="0.001140" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fl_knee.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 -0.047 -0.23" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.1 0.025 0.15"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fl_knee_joint"
+    type="revolute">
+    <origin
+      xyz="0 0.0568 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="fl_hipy" />
+    <child
+      link="fl_knee" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="-2.7"
+      upper="2.7"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="fl_wheel">
+    <inertial>
+      <origin
+        xyz="0.000000 0.022172 0.000000"
+        rpy="0 0 0" />
+      <mass
+        value="1.125600" />
+      <inertia
+        ixx="0.003046"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.005754"
+        iyz="0.000000"
+        izz="0.003046" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fl_wheel.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.752941176470588 0.752941176470588 0.752941176470588 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0.022 0" rpy="1.57079632 0 0"/>
+        <geometry>
+          <cylinder length="0.054" radius="0.095"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fl_wheel_joint"
+    type="revolute">
+    <origin
+      xyz="0 -0.0077214 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="fl_knee" />
+    <child
+      link="fl_wheel" />
+    <axis
+      xyz="0 -1 0" />
+    <limit
+      effort="21.6"
+      velocity="79.3" 
+      lower="-99999"
+      upper="99999"/>
+  </joint>
+  <link
+    name="fr_hipx">
+    <inertial>
+      <origin
+        xyz="0.092323 -0.049818 -0.000115"
+        rpy="0 0 0" />
+      <mass
+        value="1.421394" />
+      <inertia
+        ixx="0.002730"
+        ixy="0.000245"
+        ixz="0.000001"
+        iyy="0.003115"
+        iyz="0.000008"
+        izz="0.003078" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fr_hipx.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+       <origin xyz="0.095 -0.105 0" rpy="1.57079632 0 0"/>
+          <geometry>
+             <cylinder length="0.04" radius="0.062"/>
+          </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fr_hipx_joint"
+    type="revolute">
+    <origin
+      xyz="0.2241 -0.09 0"
+      rpy="0 0 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="fr_hipx" />
+    <axis
+      xyz="1 0 0" />
+    <limit
+      lower="-0.34"
+      upper="0.34"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+    <link
+    name="fr_hipy">
+    <inertial>
+      <origin
+        xyz="0.000063 -0.048637 -0.180966"
+        rpy="0 0 0" />
+      <mass
+        value="1.742318" />
+      <inertia
+        ixx="0.024840"
+        ixy="0.000004"
+        ixz="0.000008"
+        iyy="0.026181"
+        iyz="-0.001843"
+        izz="0.002936" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fr_hipy.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 -0.06 -0.245" rpy="1.57079632 0 0"/>
+       <geometry>
+          <cylinder length="0.08" radius="0.064"/>
+       </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fr_hipy_joint"
+    type="revolute">
+    <origin
+      xyz="0.0959 -0.0671 0"
+      rpy="0 0 0" />
+    <parent
+      link="fr_hipx" />
+    <child
+      link="fr_hipy" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="-1.65"
+      upper="1.65"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="fr_knee">
+    <inertial>
+      <origin
+        xyz="0.000000 0.030679 -0.170296"
+        rpy="0 0 0" />
+      <mass
+        value="1.252184" />
+      <inertia
+        ixx="0.015551"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.016053"
+        iyz="-0.000788"
+        izz="0.001140" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fr_knee.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.047 -0.23" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.1 0.025 0.15"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fr_knee_joint"
+    type="revolute">
+    <origin
+      xyz="0 -0.0568 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="fr_hipy" />
+    <child
+      link="fr_knee" />
+    <axis
+      xyz="0 -1 0" />
+    <limit
+      lower="-2.7"
+      upper="2.7"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="fr_wheel">
+    <inertial>
+      <origin
+        xyz="0.000000 -0.022172 0.000000"
+        rpy="0 0 0" />
+      <mass
+        value="1.125600" />
+      <inertia
+        ixx="0.003046"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.005754"
+        iyz="0.000000"
+        izz="0.003046" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/fr_wheel.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.752941176470588 0.752941176470588 0.752941176470588 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 -0.022 0" rpy="1.57079632 0 0"/>
+        <geometry>
+          <cylinder length="0.054" radius="0.095"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="fr_wheel_joint"
+    type="revolute">
+    <origin
+      xyz="0 0.0077214 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="fr_knee" />
+    <child
+      link="fr_wheel" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      effort="21.6"
+      velocity="79.3" 
+      lower="-99999"
+      upper="99999"/>
+  </joint>
+  <link
+    name="hl_hipx">
+    <inertial>
+      <origin
+        xyz="-0.092323 0.049818 -0.000115"
+        rpy="0 0 0" />
+      <mass
+        value="1.421394" />
+      <inertia
+        ixx="0.002730"
+        ixy="0.000245"
+        ixz="-0.000001"
+        iyy="0.003115"
+        iyz="-0.000008"
+        izz="0.003078" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hl_hipx.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+       <origin xyz="-0.095 0.105 0" rpy="1.57079632 0 0"/>
+          <geometry>
+             <cylinder length="0.04" radius="0.062"/>
+          </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hl_hipx_joint"
+    type="revolute">
+    <origin
+      xyz="-0.2241 0.09 0"
+      rpy="0 0 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="hl_hipx" />
+    <axis
+      xyz="-1 0 0" />
+    <limit
+      lower="-0.34"
+      upper="0.34"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+    <link
+    name="hl_hipy">
+    <inertial>
+      <origin
+        xyz="-0.000063 0.048587 -0.180966"
+        rpy="0 0 0" />
+      <mass
+        value="1.742318" />
+      <inertia
+        ixx="0.024840"
+        ixy="0.000004"
+        ixz="-0.000008"
+        iyy="0.026181"
+        iyz="0.001843"
+        izz="0.002936" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hl_hipy.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.06 -0.245" rpy="1.57079632 0 0"/>
+       <geometry>
+          <cylinder length="0.08" radius="0.064"/>
+       </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hl_hipy_joint"
+    type="revolute">
+    <origin
+      xyz="-0.0959 0.0671 0"
+      rpy="0 0 0" />
+    <parent
+      link="hl_hipx" />
+    <child
+      link="hl_hipy" />
+    <axis
+      xyz="0 -1 0" />
+    <limit
+      lower="-1.65"
+      upper="1.65"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+    <link
+    name="hl_knee">
+    <inertial>
+      <origin
+        xyz="0.000000 -0.030629 -0.170296"
+        rpy="0 0 0" />
+      <mass
+        value="1.252184" />
+      <inertia
+        ixx="0.015551"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.016053"
+        iyz="0.000788"
+        izz="0.001140" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hl_knee.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 -0.047 -0.23" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.1 0.025 0.15"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hl_knee_joint"
+    type="revolute">
+    <origin
+      xyz="0 0.05675 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="hl_hipy" />
+    <child
+      link="hl_knee" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="-2.7"
+      upper="2.7"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="hl_wheel">
+    <inertial>
+      <origin
+        xyz="0.000000 0.022172 0.000000"
+        rpy="0 0 0" />
+      <mass
+        value="1.125600" />
+      <inertia
+        ixx="0.003046"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.005754"
+        iyz="0.000000"
+        izz="0.003046" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hl_wheel.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.752941176470588 0.752941176470588 0.752941176470588 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0.022 0" rpy="1.57079632 0 0"/>
+        <geometry>
+          <cylinder length="0.054" radius="0.095"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hl_wheel_joint"
+    type="revolute">
+    <origin
+      xyz="0 -0.0076714 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="hl_knee" />
+    <child
+      link="hl_wheel" />
+    <axis
+      xyz="0 -1 0" />
+    <limit
+      effort="21.6"
+      velocity="79.3" 
+      lower="-99999"
+      upper="99999"/>
+  </joint>
+  <link
+    name="hr_hipx">
+    <inertial>
+      <origin
+        xyz="-0.092472 -0.049818 -0.000115"
+        rpy="0 0 0" />
+      <mass
+        value="1.421394" />
+      <inertia
+        ixx="0.002730"
+        ixy="0.000245"
+        ixz="0.000000"
+        iyy="0.003117"
+        iyz="0.000008"
+        izz="0.003080" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hr_hipx.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+       <origin xyz="-0.095 -0.105 0" rpy="1.57079632 0 0"/>
+          <geometry>
+             <cylinder length="0.04" radius="0.062"/>
+          </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hr_hipx_joint"
+    type="revolute">
+    <origin
+      xyz="-0.2241 -0.09 0"
+      rpy="0 0 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="hr_hipx" />
+    <axis
+      xyz="-1 0 0" />
+    <limit
+      lower="-0.34"
+      upper="0.34"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="hr_hipy">
+    <inertial>
+      <origin
+        xyz="-0.000059 -0.048637 -0.180968"
+        rpy="0 0 0" />
+      <mass
+        value="1.742318" />
+      <inertia
+        ixx="0.024841"
+        ixy="-0.000004"
+        ixz="-0.000007"
+        iyy="0.026181"
+        iyz="-0.001843"
+        izz="0.002936" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hr_hipy.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 -0.06 -0.245" rpy="1.57079632 0 0"/>
+       <geometry>
+          <cylinder length="0.08" radius="0.064"/>
+       </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hr_hipy_joint"
+    type="revolute">
+    <origin
+      xyz="-0.0959 -0.0671 0"
+      rpy="0 0 0" />
+    <parent
+      link="hr_hipx" />
+    <child
+      link="hr_hipy" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="-1.65"
+      upper="1.65"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="hr_knee">
+    <inertial>
+      <origin
+        xyz="0.000000 0.030679 -0.170296"
+        rpy="0 0 0" />
+      <mass
+        value="1.252184" />
+      <inertia
+        ixx="0.015551"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.016053"
+        iyz="-0.000788"
+        izz="0.001140" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hr_knee.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.498039215686275 0.498039215686275 0.498039215686275 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.047 -0.23" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.1 0.025 0.15"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hr_knee_joint"
+    type="revolute">
+    <origin
+      xyz="0 -0.0568 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="hr_hipy" />
+    <child
+      link="hr_knee" />
+    <axis
+      xyz="0 -1 0" />
+    <limit
+      lower="-2.7"
+      upper="2.7"
+      effort="130"
+      velocity="14.66" />
+  </joint>
+  <link
+    name="hr_wheel">
+    <inertial>
+      <origin
+        xyz="0.000000 -0.022172 0.000000"
+        rpy="0 0 0" />
+      <mass
+        value="1.125600" />
+      <inertia
+        ixx="0.003046"
+        ixy="0.000000"
+        ixz="0.000000"
+        iyy="0.005754"
+        iyz="0.000000"
+        izz="0.003046" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="../meshes/hr_wheel.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.752941176470588 0.752941176470588 0.752941176470588 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 -0.022 0" rpy="1.57079632 0 0"/>
+        <geometry>
+          <cylinder length="0.054" radius="0.095"/>
+        </geometry>
+    </collision>
+  </link>
+  <joint
+    name="hr_wheel_joint"
+    type="revolute">
+    <origin
+      xyz="0 0.0077214 -0.25"
+      rpy="0 0 0" />
+    <parent
+      link="hr_knee" />
+    <child
+      link="hr_wheel" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      effort="21.6"
+      velocity="79.3" 
+      lower="-99999"
+      upper="99999"/>
+  </joint>
+</robot>

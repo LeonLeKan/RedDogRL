@@ -1,0 +1,81 @@
+# 参数速查（最终版）
+
+> 完整设计、推导、奖励/课程/验收见 [design.md](design.md)。
+> 本文只是速查表。早期版本的 `0.4268/0.8536`、`130/14.66`、`clip 1/2`、`0.35/0.5/30`、`400/10`、`53 维 + MLP` 均已作废，以本文和 `design.md` 为准。
+
+## 1. 默认姿态（K204 内收）
+
+| 腿 | hipx | hipy | knee | wheel |
+| --- | --- | --- | --- | --- |
+| fl | 0 | -0.8 | -1.4 | 0 |
+| fr | 0 | +0.8 | +1.4 | 0 |
+| hl | 0 | +0.8 | +1.4 | 0 |
+| hr | 0 | -0.8 | -1.4 | 0 |
+
+- 站高 **0.4755 m**；轮心 x ±0.2818，y ±0.2062；前后/左右对称。
+- 静载：hipx 11.72 / hipy 3.85 / knee 14.24 N·m；kp 80 静差 0.146 / 0.048 / 0.178 rad。
+
+## 2. 执行器
+
+| 组 | kp | kd | effort | velocity | armature |
+| --- | --- | --- | --- | --- | --- |
+| 腿 | 80 | 2 | 76.4 | 12.57 | 0 |
+| 轮 | 0 | 0.6 | 21.6 | 79.3 | 0.00243216 |
+
+- 训练侧 `DelayedPDActuatorCfg`：`min_delay=0, max_delay=1`；K204 runner 无 delay。
+- 控制 0.02 s（50 Hz）；仿真 dt 0.005，decimation 4。
+
+## 3. 动作（16 维）
+
+| 段 | 维度 | 目标 | scale |
+| --- | --- | --- | --- |
+| 腿位置 | 12 | hipx/hipy/knee | 0.125 / 0.25 / 0.25 |
+| 轮速 | 4 | wheel | 5.0 rad/s |
+
+- 顺序：每腿 `hipx, hipy, knee, wheel`（fl → fr → hl → hr）。
+- 全局 clip **±100**；`last_action` 也是裁剪后的值。
+- 目标 = `action × scale + default`；轮目标 = `action × 5.0`。
+
+## 4. 观测（59 × 6 = 354）
+
+| 段 | 维度 | 内容 | 缩放 |
+| --- | --- | --- | --- |
+| 指令 | 3 | vx, vy, yaw | 2, 2, 1.0 |
+| 相位 | 2 | sin, cos（0.5 s） | 1 |
+| 角速度 | 3 | base_ang_vel | 0.25 |
+| 重力 | 3 | projected_gravity | 1 |
+| 位置 | 16 | 12 腿（相对默认）+ 4 轮强制 0 | 1 |
+| 速度 | 16 | 全部 16 关节 | 0.05 |
+| 上次动作 | 16 | 每腿 4 维 | 1 |
+
+- 历史 6 帧，**newest 在 head**。
+- 相位每 episode 重置；`run_cnt × 0.02 mod 0.5 / 0.5`。
+
+## 5. 策略（HIM-59）
+
+| 模块 | 输入 | 隐藏 | 输出 |
+| --- | --- | --- | --- |
+| encoder | 354 | 128 → 64 | 19（3 速度 + 16 latent） |
+| target（训练） | 59 | 128 → 64 | 16 |
+| actor | 78 | 512 → 256 → 128 | 16 |
+| critic | 243 | 512 → 256 → 128 | 1 |
+| prototype | — | — | 32 × 16 |
+
+- latent L2 归一化（eps 1e-12）；速度标签真实 base_lin_vel × 2.0。
+- target 输入 = 下一帧 59 去指令 3 + 真实速度 3 = 59；对比 Sinkhorn eps 0.05 / 3 次，temp 3.0。
+- PPO：**24 steps/env**、5 epochs、4 minibatches、lr 1e-3、KL 0.01、entropy 0.003、gamma 0.99、lam 0.95、clip 0.2。
+- estimator：Adam lr 1e-3、grad clip 10、lr 跟随 PPO。
+
+## 6. 指令
+
+- `heading_command = true`；stiffness 1.0；`yaw = clamp(1.0 × heading_error, -1, 1)`。
+- 观测缩放 **(2, 2, 1.0)**；heading 模式下 yaw 不乘 0.25。
+- `rel_heading_envs = 1.0`；所有 env 走 heading。
+- 指令桶、地形限速、奖励/课程见 `design.md` §4。
+- 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
+
+## 7. 部署
+
+- ONNX 输入 `[batch, 354]`，输出 `[batch, 16]`；图内含 encoder + actor；target/prototype 不导出。
+- K204 runner 不改；部署前在 MuJoCo 跑站立、0.2 rad/s 斜坡、2 m/s、10 cm 台阶（15 cm 后续）。
+- 必须对齐：16 默认姿态、4 组 kp/kd、16 动作 scale、clip 100、观测顺序/缩放、6 帧 newest-first、q16 四个零、phase 0.5 s、动作每腿 4 维。
