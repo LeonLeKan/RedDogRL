@@ -58,7 +58,17 @@ def update_gait_level_from_terrain_mean(terrain_level_mean: float | torch.Tensor
 
 
 def gait_level_tensor(env) -> torch.Tensor:
-    return torch.full((env.num_envs,), gait_level, device=env.device)
+    """Per-env gait level: flat tiles stay at 0, stairs/rough use the global terrain mean.
+
+    M20 avoids this by training flat and rough as separate tasks.  We put flat tiles into the
+    rough terrain mix for a single policy, so the global gait level would otherwise switch on
+    rotation/air-time rewards on flat tiles as well.
+    """
+    level = torch.full((env.num_envs,), gait_level, device=env.device)
+    category = getattr(env, "reddog_terrain_category", None)
+    if category is None:
+        return level
+    return torch.where(category == 0, torch.zeros_like(level), level)  # 0 == FLAT
 
 
 # ------------------------------------------------------------------------------------------------
@@ -651,7 +661,7 @@ def feet_clearance(
 
     missing = torch.clamp(target_height - lift, min=0.0)
     command = env.command_manager.get_command(command_name)
-    gate = (command[:, 0] > forward_threshold) & (gait_level > 0.1)
+    gate = (command[:, 0] > forward_threshold) & (gait_level_tensor(env) > 0.1)
     return torch.sum(missing * lateral_speed * in_air.float(), dim=1) * gate.float()
 
 
@@ -661,7 +671,7 @@ def feet_stumble(env, sensor_cfg: SceneEntityCfg):
     forces_z = torch.abs(forces[:, :, 2])
     forces_xy = torch.linalg.norm(forces[:, :, :2], dim=2)
     hit_vertical = torch.any(forces_xy > 5.0 * forces_z, dim=1).float()
-    return hit_vertical * (gait_level > 0.1)
+    return hit_vertical * (gait_level_tensor(env) > 0.1)
 
 
 def is_terminated(env) -> torch.Tensor:

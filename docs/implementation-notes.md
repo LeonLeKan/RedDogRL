@@ -23,6 +23,7 @@
 | 高地形 joint 惩罚 | §4.4 台阶 `hipy/knee` 惩罚 ×0.1 | 仅行走/转向时 ×0.1；停车/低速恢复 ×1.0 | 0.1 是为了走台阶时腿能适应台阶高度；停车/低速时恢复完整惩罚，避免停在台阶上把一条腿抬起来 |
 | `gait_level` 缩放哪些项 | §4.7 写“缩放 air-time/rotation/feet_slide” | 只缩放 `feet_air_time_ang_z_M20`、`rotation_gait_status`、`rotation_gait_symmetry`、`feet_slide_ang_z_cmd` | 严格按 §4.7；M20 还缩放 action_rate/torque/contact 等，但文档没有列，代码不扩大 |
 | 平地任务的 `gait_level` | §4.7 “平地≈0” | 平地任务没有地形课程，`gait_level` 恒为 0 | 平地不需要“强制迈步”；旋转靠 `track_ang` 和轮差速，不依赖 rotation gait |
+| rough 内 flat 子地形的 `gait_level` | §4.7 写“平地≈0”，但 M20 rough 没有 flat | `gait_level_tensor` 按 env 地形类别：flat→0，stairs/rough→全局值 | M20 用 flat/rough 两个任务；红狗 rough 含 18% flat，全局 gait_level=1 会让 flat 也拿 rotation/air-time 奖励。实测平地低速抬左前轮，根因是这一层缺失 |
 | `base_height` 的台阶处理 | §4.4 “台阶上地形相对/关闭” | 始终使用 3×3 小 scanner 的地形相对高度，deadband 0.04 | 地形相对比按任务切换更连续；deadband 保证 3 cm 左右的 PD 静差不受罚 |
 | 终止去抖 | §4.5 “加 0.05–0.1 s 去抖” | bad_orientation 0.05 s，low_height 0.1 s，base_contact 直接用 contact sensor 的 `current_contact_time > 0.15 s` | contact sensor 已经维护连续接触时间，不需要再加一层缓冲 |
 | terminal target | §3.2 “reset 时不能拿新 episode 的帧” | 打开 `compute_final_obs=True`，训练循环在 `(terminated \| time_outs).any()` 时用 `extras["final_obs"]` 作为 `o_{t+1}` | IsaacLab 3.0 的 same-step autoreset 会在返回前 reset；`final_obs` 是 `_reset_idx` 之前的末状态。非终止 env 的 final_obs 与返回 obs 在 target 用到的维度上相同 |
@@ -52,7 +53,7 @@
 | §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 原表权重逐项一致；新增 `low_speed_wheel_contact`（0.5，非平地，P0）；`joint_mirror` 未实现（文档要求去掉） |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
 | §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
-| §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 一致；构造阶段首次 reset 不更新等级，避免坐标系未对齐时误加一级 |
+| §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 一致；构造阶段首次 reset 不更新等级，避免坐标系未对齐时误加一级；gait_level 按 env 地形类别覆盖，flat=0 |
 | §5 | 验收指标 | 未写进代码 | 属于评估阶段，用 `play.py`/评估脚本完成 |
 | §6 | P0–P4 | 代码覆盖 P0 接口、P1/P2 训练；P3 还缺第二阶段 DR | 见 §3 |
 | §7.1 | 部署逐项一致 | 见 README 的“和 K204 对齐的关键点” | 一致 |
@@ -83,4 +84,5 @@
 - 9 级台阶出生位姿：x/y ±0.5 m 时轮心最远可到平台边缘外（平台半宽 0.75 m），轮子会嵌进第一级台阶；改为 ±0.2 m 后实测四轮 |x|,|y| ≤ 0.38 m，均在中心平台内。
 - P0 命令：直接置 `is_standing_env=True` 后 `_update_command` 输出 `[0,0,0]`；置 False、heading 目标 +0.5 rad 时输出 `[0,0,0.5]`，停车与原地转已分开。
 - P0 训练冒烟：`train.py --num_envs 2 --max_iterations 2` 正常退出；`Reward Manager` 中已注册 `low_speed_wheel_contact`。
+- per-env gait：`gait_level=1`、地形类别 `[0,1,2,0]` 时 `gait_level_tensor` 输出 `[0,1,1,0]`；训练冒烟正常退出。
 - ONNX：导出图 IO 为 `[batch,354]→[batch,16]`；ONNXRuntime 与 torch 前向 max diff ≈ 1.5e-7。

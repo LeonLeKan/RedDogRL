@@ -77,6 +77,7 @@
 - 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
 - 非平地低速四轮接地：`low_speed_wheel_contact` weight 0.5，`norm(cmd_xy)<0.2 && |wz|<0.1`。
 - 台阶 `hipy/knee` 的 0.1 缩放只在行走/转向时生效；停车/低速恢复 1.0。
+- `gait_level` 按 env 地形类别：flat 子地形 = 0，stairs/rough = 全局 `exp(mean-3)` 值；rough 里的 flat 不吃 rotation/air-time 奖励。
 
 ## 7. 部署
 

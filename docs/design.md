@@ -215,6 +215,7 @@
 | slopes | 0.10 | `HfPyramidSlopedTerrainCfg`，0–0.20 |
 
 - 地形类型/比例以 **M20 的 `ROUGH_TERRAINS_CFG`** 为底；HIMLoco 提供台阶比例/尺寸（0.05+0.18d、0.30）；**flat 是红狗新增**（M20 的 rough 没有 flat，但 2 m/s 需要平地）。
+- 因为 rough 里混入了 flat，`gait_level` 必须按 env 的地形类别覆盖：**flat 子地形恒为 0，stairs/rough 用全局值**。M20 靠 flat/rough 两个任务避免这个问题；红狗用一个 rough 任务，需要这一层覆盖。
 - 台阶尺寸参考 HIMLoco + 旧 K204 的 10 cm；本阶段训练 0.05–0.10，评估 0.10；15 cm 暂不作为目标。
 - 训练用金字塔台阶；评估另做直楼梯（10 级、0.10/0.30）。
 - 地形课程 `curriculum=True`；从头训练 `max_init_terrain_level=0–2`；从旧模型续训 3–5（M20/HIMLoco 默认 5 是 warm start，不算课程本身）。
@@ -326,7 +327,7 @@
 | 课程 | 参考 | 机制 |
 | --- | --- | --- |
 | 地形等级 | **M20** `terrain_levels_vel` | 走出 `size/2` 升级；走不到 `abs(cmd)×T×0.5` 降级 |
-| 步态等级 | **M20** `gait_level` | `exp(mean-3)`；平地≈0，台阶≥3 = 1；缩放 air-time/rotation/feet_slide |
+| 步态等级 | **M20** `gait_level` | 全局 `exp(mean-3)`；**按 env 地形类别覆盖：flat=0，stairs/rough=全局值**；缩放 air-time/rotation/feet_slide |
 | 指令桶 | **M20 固定比例** + 红狗 heading 改造 | 固定比例；纯横移 10%；组合桶同时给 vx+vy（vx≥1.0 时 vy=0）；精度桶 0.1–0.3；高速桶 1.5–2.0；M20 的 `rel_only_ang_z` 在 heading 下无效，改成 Δψ |
 | 地形限速 | **新增**（M20/HIMLoco 都没有） | vx：flat 2.0 / stairs 0.5 / rough 1.0；vy：0.4 / 0.2 / 0.3 |
 | 2 m/s warmup | 新增（可选） | 前 300–500 iter vx 上限 1.0 |
