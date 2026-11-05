@@ -166,14 +166,17 @@ class RedDogVelocityCommand(CommandTerm):
         vy = torch.zeros(n, device=self.device)
         yaw_rate = torch.zeros(n, device=self.device)
         side = torch.where(torch.rand(n, device=self.device) < 0.5, -1.0, 1.0)
+        direction = torch.where(torch.rand(n, device=self.device) < 0.5, -1.0, 1.0)
         lateral_cap = torch.tensor(cfg.lateral_speed_cap, dtype=torch.float, device=self.device)[category]
+        backward_cap = torch.full_like(cap, cfg.backward_speed_limit)
 
-        # straight: vx in [0.5, min(2.0, cap)]
+        # straight: forward 0.5-2.0 m/s, backward 0.5-1.0 m/s (K204 S-key limit).
         if mask_straight.any():
             low = torch.full_like(vx, cfg.straight_vx[0])
             high = torch.minimum(torch.full_like(vx, cfg.straight_vx[1]), cap)
+            high = torch.where(direction < 0.0, torch.minimum(high, backward_cap), high)
             high = torch.maximum(high, low)
-            vx = torch.where(mask_straight, low + torch.rand_like(vx) * (high - low), vx)
+            vx = torch.where(mask_straight, direction * (low + torch.rand_like(vx) * (high - low)), vx)
 
         # turn in place: yaw-rate input +/- [0.1, 0.8] rad/s (K204 keyboard max is 0.8)
         if mask_turn.any():
@@ -214,14 +217,18 @@ class RedDogVelocityCommand(CommandTerm):
             no_turn = roll < 1.0 / 3.0
             yaw_rate = torch.where(mask_high & ~no_turn, side * mag, yaw_rate)
 
-        # combined: vx in [0.2, min(2.0, cap)], vy +/- cap (zero at high vx), yaw rate +/- [0.1, 0.5]
+        # combined: forward 0.2-2.0 / backward 0.2-1.0 m/s; vy +/- cap (zero at high |vx|);
+        # yaw rate +/- [0.1, 0.5]
         if mask_combined.any():
             low = torch.full_like(vx, cfg.combined_vx[0])
             high = torch.minimum(torch.full_like(vx, cfg.combined_vx[1]), cap)
+            high = torch.where(direction < 0.0, torch.minimum(high, backward_cap), high)
             high = torch.maximum(high, low)
-            vx = torch.where(mask_combined, low + torch.rand_like(vx) * (high - low), vx)
+            vx = torch.where(mask_combined, direction * (low + torch.rand_like(vx) * (high - low)), vx)
             combined_vy = (2.0 * torch.rand_like(vy) - 1.0) * lateral_cap
-            combined_vy = torch.where(vx >= cfg.high_speed_vy_cutoff, torch.zeros_like(combined_vy), combined_vy)
+            combined_vy = torch.where(
+                torch.abs(vx) >= cfg.high_speed_vy_cutoff, torch.zeros_like(combined_vy), combined_vy
+            )
             vy = torch.where(mask_combined, combined_vy, vy)
             mag = cfg.combined_yaw_rate[0] + torch.rand_like(vx) * (
                 cfg.combined_yaw_rate[1] - cfg.combined_yaw_rate[0]
@@ -291,6 +298,7 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     high_speed_turn_yaw_rate: tuple[float, float] = (0.1, 0.3)
     combined_vx: tuple[float, float] = (0.2, 2.0)
     combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
+    backward_speed_limit: float = 1.0
     yaw_rate_duration: tuple[float, float] = (1.0, 2.5)
     yaw_rate_cutoff_hz: float = 0.5
 

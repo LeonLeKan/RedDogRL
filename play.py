@@ -332,7 +332,7 @@ class ManualKeyboard:
                 self.request_terrain = (TERRAIN_KEYS[name], 0)
             return True
 
-        self.command[0] = min(2.0, max(0.0, self.command[0]))
+        self.command[0] = min(2.0, max(-1.0, self.command[0]))
         self.command[1] = min(0.4, max(-0.4, self.command[1]))
         print(f"[MANUAL] cmd vx {self.command[0]:+.2f} vy {self.command[1]:+.2f}")
         return True
@@ -381,7 +381,7 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         command_term._resample_command = lambda env_ids: None
 
     initial_command = [
-        clamp(args_cli.cmd_vx if args_cli.cmd_vx is not None else 0.0, 0.0, 2.0),
+        clamp(args_cli.cmd_vx if args_cli.cmd_vx is not None else 0.0, -1.0, 2.0),
         clamp(args_cli.cmd_vy if args_cli.cmd_vy is not None else 0.0, -0.4, 0.4),
     ]
     if MANUAL_COMMAND:
