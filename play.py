@@ -13,8 +13,10 @@ with a 1.8 cm shaft and a 5.5 cm head.  Change the constants below to retune.
 
 ``--manual`` replaces random command sampling with keyboard setpoints: W/S adjust
 ``vx`` by 0.2, A/D adjust ``vy`` by 0.1, Q/E rotate the heading target by 0.2 rad,
-SPACE stops and holds the current heading.  The heading controller still produces
-``wz``, matching the K204 deployment interface.
+SPACE stops and holds the current heading.  At zero ``vx/vy`` with the heading target
+reached, the manual command is treated as standing and ``wz`` is zeroed (same as the
+training stop bucket); while a Q/E heading target is still being tracked, the heading
+controller keeps producing ``wz``.
 Digits 1-6 select flat/stairs_up/stairs_down/boxes/rough/slopes, UP/DOWN change
 the terrain difficulty level, and R resets the robot on the current tile.
 """
@@ -356,6 +358,16 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
             print("  keyboard   : disabled in headless mode")
 
     robot = env.scene["robot"]
+
+    def update_manual() -> None:
+        """Apply the manual setpoint; zero the whole command when parked (P0 stop semantics)."""
+        values = keyboard.command if keyboard is not None else initial_command
+        apply_manual_velocity(command, values)
+        heading_error = wrap_to_pi(command_term.heading_target - robot.data.heading_w)
+        parked = abs(values[0]) < 1e-6 and abs(values[1]) < 1e-6
+        command_term.is_standing_env[:] = (torch.abs(heading_error) < 0.05) if parked else False
+        command_term._update_command()
+
     env_ids = torch.arange(env.num_envs, device=env.device)
     arrows = None
     if env.sim.has_gui or env.sim.visualizers:
@@ -369,9 +381,11 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
     error_wz = 0.0
     count = 0
     command = env.command_manager.get_command("base_velocity")
+    if MANUAL_COMMAND:
+        update_manual()
     for step in range(args_cli.num_steps):
         if MANUAL_COMMAND:
-            apply_manual_velocity(command, keyboard.command if keyboard else initial_command)
+            update_manual()
         with torch.no_grad():
             actions = actor.act_deterministic(obs["policy"].to(env.device))
         obs, _, terminated, time_outs, _ = env.step(actions)
@@ -389,12 +403,16 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
                 if has_terrain:
                     apply_manual_velocity(command, keyboard.command)
                     command_term.heading_target[0] = 0.0
+                    command_term.is_standing_env[0] = (
+                        abs(keyboard.command[0]) < 1e-6 and abs(keyboard.command[1]) < 1e-6
+                    )
                     command_term._update_command()
                     name = terrain_name if name is None else name
                     level = terrain_level + delta if delta else terrain_level
                     terrain_name = name
                     terrain_level = set_terrain(env, name, level, 0)
                     obs, _ = env.reset(torch.tensor([0], device=env.device))
+                    update_manual()
                     print(f"[MANUAL] terrain {terrain_name} level {terrain_level}")
                 else:
                     print("[MANUAL] no terrain generator in this task")
@@ -403,8 +421,12 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
                 keyboard.request_reset = False
                 apply_manual_velocity(command, keyboard.command)
                 command_term.heading_target[0] = 0.0
+                command_term.is_standing_env[0] = (
+                    abs(keyboard.command[0]) < 1e-6 and abs(keyboard.command[1]) < 1e-6
+                )
                 command_term._update_command()
                 obs, _ = env.reset(torch.tensor([0], device=env.device))
+                update_manual()
             if keyboard.heading_delta:
                 command_term.heading_target[:] = wrap_to_pi(
                     command_term.heading_target + keyboard.heading_delta
@@ -417,7 +439,7 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
                 command_term.heading_target[:] = robot.data.heading_w
                 command_term._update_command()
         if MANUAL_COMMAND:
-            apply_manual_velocity(command, keyboard.command if keyboard else initial_command)
+            update_manual()
 
         command = env.command_manager.get_command("base_velocity")
         velocity = robot.data.root_lin_vel_b.torch
