@@ -3,13 +3,16 @@
 
 """Play a trained HIM-59 policy.  The policy is deterministic (distribution mean).
 
-The viewport follows a single robot and draws two flat arrows at the base:
+The viewport follows a single robot's translation and draws two flat arrows at the base:
 
 * orange: commanded base-frame linear velocity ``(vx, vy)``, along the robot heading
 * blue: measured world-frame horizontal linear velocity ``(vx, vy)``
 
 Arrow length is proportional to speed (0.55 m per m/s, clamped to 0.18-1.10 m),
 with a 1.8 cm shaft and a 5.5 cm head.  Change the constants below to retune.
+
+The viewport camera follows the robot; Alt+LMB orbits around it and the wheel zooms.
+RMB looks around in place and MMB pans (Isaac Sim viewport defaults).
 
 ``--manual`` replaces random command sampling with keyboard setpoints: W/S adjust
 ``vx`` by 0.2, A/D adjust ``vy`` by 0.1, Q/E rotate the heading target by 0.2 rad,
@@ -25,6 +28,8 @@ import argparse
 import os
 import sys
 import time
+
+import numpy as np
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
@@ -134,16 +139,71 @@ class VelocityArrow:
         )
 
 
-def configure_view(env_cfg, follow: bool) -> None:
-    """Place the viewport close to the robot, optionally tracking it."""
+def configure_view(env_cfg) -> None:
+    """Place the viewport near env 0 without pinning its orientation every frame."""
     from isaaclab_visualizers.kit import KitVisualizerCfg
 
-    camera = {"eye": CAMERA_EYE, "lookat": CAMERA_LOOKAT}
-    if follow:
-        camera.update(origin_type="asset", origin_track_path="robot", origin_env_index=0)
-    else:
-        camera.update(origin_type="env", origin_env_index=0)
+    # "asset" tracking rewrites the camera every step, which also cancels mouse orbit/zoom.
+    camera = {"eye": CAMERA_EYE, "lookat": CAMERA_LOOKAT, "origin_type": "env", "origin_env_index": 0}
     env_cfg.sim.default_visualizer_cfg = KitVisualizerCfg(**camera)
+
+
+class FollowCamera:
+    """Translate the viewport with the robot while preserving manual orbit/zoom."""
+
+    # Shift the current center of interest by the robot's displacement instead of
+    # recomputing eye/lookat, so the view direction set with the mouse is never reset.
+    def __init__(self, sim, robot, env_index: int = 0):
+        from omni.kit.viewport.utility import get_active_viewport
+        from omni.kit.viewport.utility.camera_state import ViewportCameraState
+        from pxr import Gf
+
+        self._sim = sim
+        self._robot = robot
+        self._env_index = env_index
+        self._get_active_viewport = get_active_viewport
+        self._camera_state_type = ViewportCameraState
+        self._gf = Gf
+        self.recenter()
+
+    def _root_position(self) -> np.ndarray:
+        position = self._robot.data.root_pos_w.torch[self._env_index]
+        return position.detach().cpu().numpy().copy()
+
+    def recenter(self) -> None:
+        """Place the robot in the middle of the view and reset the follow anchor."""
+        root = self._root_position()
+        eye = root + np.array(CAMERA_EYE)
+        target = root + np.array(CAMERA_LOOKAT)
+        self._sim.set_camera_view(tuple(eye), tuple(target))
+        self._last_root = root
+
+    def _camera_state(self):
+        viewport = self._get_active_viewport()
+        if viewport is None:
+            return None
+        camera_path = viewport.get_active_camera() or "/OmniverseKit_Persp"
+        return self._camera_state_type(camera_path, viewport)
+
+    def update(self) -> None:
+        """Shift the camera by the robot's displacement, keeping its current orientation."""
+        root = self._root_position()
+        delta = root - self._last_root
+        self._last_root = root
+        if np.linalg.norm(delta) < 1e-6:
+            return
+        state = self._camera_state()
+        if state is None:
+            return
+        target = state.target_world
+        state.set_target_world(
+            self._gf.Vec3d(
+                target[0] + float(delta[0]),
+                target[1] + float(delta[1]),
+                target[2] + float(delta[2]),
+            ),
+            False,
+        )
 
 
 def terrain_columns(terrain) -> dict[int, str]:
@@ -293,7 +353,7 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         env_cfg.events.reset_base.params["pose_range"]["yaw"] = (0.0, 0.0)
     if MANUAL_TERRAIN:
         env_cfg.curriculum.terrain_levels = None
-    configure_view(env_cfg, follow=not args_cli.no_follow)
+    configure_view(env_cfg)
 
     env = gym.make(task_name, cfg=env_cfg).unwrapped
 
@@ -342,7 +402,8 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
     print(f"[INFO] loaded {checkpoint} (iteration {state.get('iteration', '?')})")
     utils.print_banner("play", task_name, env_cfg, train_cfg, checkpoint)
     print("  arrows     : orange = command, blue = actual | 1 m/s = 0.55 m")
-    print("  camera     : follow robot (use --no_follow to orbit freely)")
+    camera_hint = "free camera" if args_cli.no_follow else "follow robot"
+    print(f"  camera     : {camera_hint} | Alt+LMB orbit | wheel zoom")
     if MANUAL_COMMAND:
         print(f"  command    : manual vx {initial_command[0]:+.2f} vy {initial_command[1]:+.2f}")
     if MANUAL_TERRAIN:
@@ -358,6 +419,9 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
             print("  keyboard   : disabled in headless mode")
 
     robot = env.scene["robot"]
+    camera = None
+    if not args_cli.no_follow and env.sim.has_gui:
+        camera = FollowCamera(env.sim, robot)
 
     def update_manual() -> None:
         """Apply the manual setpoint; zero the whole command when parked (P0 stop semantics)."""
@@ -389,6 +453,8 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         with torch.no_grad():
             actions = actor.act_deterministic(obs["policy"].to(env.device))
         obs, _, terminated, time_outs, _ = env.step(actions)
+        if camera is not None:
+            camera.update()
 
         if MANUAL_COMMAND:
             reset_ids = (terminated | time_outs).nonzero(as_tuple=False).flatten()

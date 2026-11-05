@@ -69,11 +69,13 @@ python check_pose.py --viz kit --settle 100
 ## 回放与导出
 
 ```bash
-# 确定性策略回放（默认 1 个环境，相机跟随机器人）
+# 确定性策略回放（默认 1 个环境，相机跟随机器人平移）
 python play.py --task RedDog-Velocity-Flat-v0 --viz kit --checkpoint logs/him_ppo/red_dog_him_flat/<run>/model_1000.pt
 
 # 机器人上方：橙色箭头 = 指令 (vx, vy)，蓝色箭头 = 实际 (vx, vy)
-# 长度 0.55 m/(m/s)，限制 0.18–1.10 m；--num_envs N 增加环境，--no_follow 固定相机
+# 长度 0.55 m/(m/s)，限制 0.18–1.10 m；--num_envs N 增加环境
+# 相机跟随机器人：Alt+左键拖动环绕旋转，滚轮缩放，右键观察，中键平移
+# （都是 Isaac Sim Viewport 默认操作）；--no_follow 关闭跟随，使用自由相机
 
 # 手动控制速度指令和地形（先点击 Viewport 获取键盘焦点）
 python play.py --task RedDog-Velocity-Rough-v0 --viz kit --manual \
