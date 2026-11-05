@@ -18,6 +18,9 @@
 | critic 的 53 维 | §3.2 只给总数 243 = 53 + 3 + 187 | `[ang_vel 3, gravity 3, command 3, 12 腿 q, 16 dq, 16 last_action]` = 53，再接真实 `base_lin_vel 3` 和 `height_scan 187` | 轮子绝对角度恒为 0，M20 的 16 维 q 里 4 个轮位置没有信息；用 12 维腿 q 保持 53 的总数，且速度在 `[53:56]` 供 HIM 目标使用 |
 | 前向 clearance | §4.4 只写“轮心高度目标 0.05–0.10，横向速度门控，-0.01” | 摆动轮相对机身标称高度（`0.4755 - 0.095`）的抬升不足 0.075 m 时，按轮子相对机身的横向速度加权；仅在轮子离地、前进命令 > 0.1、`gait_level > 0.1` 时生效 | 直接照搬 HIMLoco 的 `height_error × foot_lateral_vel` 结构；用“抬升”而不是绝对高度，避免平地/台阶基准不同 |
 | 初始根位姿 | §4.1 只给“出生高度 0.4755 + 2–5 mm” | x/y ±0.2 m，z +2–5 mm，roll/pitch ±0.3 rad，yaw ±π，速度 x/y ±0.2、roll/pitch ±0.05 | 台阶中心平台 1.5 m 宽（±0.75 m），轮心相对 root 最远约 0.30 m；±0.5 m 在 9 级台阶会把轮子放到第一级台阶内部（实测右前轮卡死并导致长期抬轮），±0.2 m 留出轮宽余量；roll/pitch 取 M20 的值 |
+| 停车命令 | §4.3 只写停车桶 Δψ=0 | `is_standing_env=True`，每步 `(vx, vy, wz)=0`；原地转桶 `vx=vy=0` 但 `is_standing_env=False`，保留 heading 控制器的 `wz` | 参考 IsaacLab `UniformVelocityCommand`/rl_training M20：停车时机器人 yaw 漂移会让 heading 控制器输出 `wz`，策略无法区分“保航向”和“转向指令”，会触发 rotation/air-time 奖励并抬腿。只有真正停车桶清零；原地转必须保留 `wz`，不能按线速度是否为 0 判断 |
+| 低速四轮接地 | 设计没有；原 `wheel_contact` 只平地 | 新增 `low_speed_wheel_contact`，weight 0.5，非平地；`norm(cmd_xy)<0.2 && \|wz\|<0.1` 时奖励四轮接触比例 | 台阶上停车常见 2–3 轮着地，单靠 `stand_still` 压不住；用软奖励而不是硬约束，台阶边缘允许 3/4 接触；原地转时关闭，允许对角腿离地 |
+| 高地形 joint 惩罚 | §4.4 台阶 `hipy/knee` 惩罚 ×0.1 | 仅行走/转向时 ×0.1；停车/低速恢复 ×1.0 | 0.1 是为了走台阶时腿能适应台阶高度；停车/低速时恢复完整惩罚，避免停在台阶上把一条腿抬起来 |
 | `gait_level` 缩放哪些项 | §4.7 写“缩放 air-time/rotation/feet_slide” | 只缩放 `feet_air_time_ang_z_M20`、`rotation_gait_status`、`rotation_gait_symmetry`、`feet_slide_ang_z_cmd` | 严格按 §4.7；M20 还缩放 action_rate/torque/contact 等，但文档没有列，代码不扩大 |
 | 平地任务的 `gait_level` | §4.7 “平地≈0” | 平地任务没有地形课程，`gait_level` 恒为 0 | 平地不需要“强制迈步”；旋转靠 `track_ang` 和轮差速，不依赖 rotation gait |
 | `base_height` 的台阶处理 | §4.4 “台阶上地形相对/关闭” | 始终使用 3×3 小 scanner 的地形相对高度，deadband 0.04 | 地形相对比按任务切换更连续；deadband 保证 3 cm 左右的 PD 静差不受罚 |
@@ -45,8 +48,8 @@
 | §3.3 | ONNX 只含 encoder+actor | `export_onnx.py` | 一致 |
 | §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
 | §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.10/0.30；max_init 0–2；curriculum | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10，归一化后落在文档区间 |
-| §4.3 | 七类桶 10/15/15/20/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，vx≥1.0 时 vy=0 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；参考 M20/HIMLoco 的 vx+vy 同时采样 |
-| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 权重逐项一致；`joint_mirror` 未实现（文档要求去掉） |
+| §4.3 | 七类桶 10/15/15/20/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，vx≥1.0 时 vy=0 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；参考 M20/HIMLoco 的 vx+vy 同时采样；停车桶每步清零，原地转保留 `wz` |
+| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 原表权重逐项一致；新增 `low_speed_wheel_contact`（0.5，非平地，P0）；`joint_mirror` 未实现（文档要求去掉） |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
 | §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
 | §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 一致；构造阶段首次 reset 不更新等级，避免坐标系未对齐时误加一级 |
@@ -78,4 +81,6 @@
 - 轮向：左侧 fl/hl 负、右侧 fr/hr 正给目标，机器人沿 +x 前进（约 0.5 m/s，对应 5 rad/s × 0.095 m）。
 - 指令采样（600 个样本）：纯横移约 10%，组合桶 vx+vy 同时非零；flat 的 |vy| ≤ 0.4、stairs ≤ 0.2、rough ≤ 0.3；组合桶 vx≥1.0 的样本 vy=0；无超上限样本。
 - 9 级台阶出生位姿：x/y ±0.5 m 时轮心最远可到平台边缘外（平台半宽 0.75 m），轮子会嵌进第一级台阶；改为 ±0.2 m 后实测四轮 |x|,|y| ≤ 0.38 m，均在中心平台内。
+- P0 命令：直接置 `is_standing_env=True` 后 `_update_command` 输出 `[0,0,0]`；置 False、heading 目标 +0.5 rad 时输出 `[0,0,0.5]`，停车与原地转已分开。
+- P0 训练冒烟：`train.py --num_envs 2 --max_iterations 2` 正常退出；`Reward Manager` 中已注册 `low_speed_wheel_contact`。
 - ONNX：导出图 IO 为 `[batch,354]→[batch,16]`；ONNXRuntime 与 torch 前向 max diff ≈ 1.5e-7。

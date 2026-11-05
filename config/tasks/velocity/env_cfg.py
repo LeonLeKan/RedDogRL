@@ -265,6 +265,8 @@ class RewardsCfg:
             "command_name": "base_velocity",
             "asset_cfg": SceneEntityCfg("robot", joint_names=HIPY_JOINT_NAMES),
             "sensor_cfg": SceneEntityCfg("height_scanner_base"),
+            "low_speed_lin_threshold": 0.2,
+            "low_speed_ang_threshold": 0.1,
         },
     )
     knee_joint_pos_penalty = RewTerm(
@@ -274,6 +276,8 @@ class RewardsCfg:
             "command_name": "base_velocity",
             "asset_cfg": SceneEntityCfg("robot", joint_names=KNEE_JOINT_NAMES),
             "sensor_cfg": SceneEntityCfg("height_scanner_base"),
+            "low_speed_lin_threshold": 0.2,
+            "low_speed_ang_threshold": 0.1,
         },
     )
 
@@ -344,6 +348,16 @@ class RewardsCfg:
         func=mdp.wheel_contact,
         weight=0.3,
         params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True)},
+    )
+    low_speed_wheel_contact = RewTerm(
+        func=mdp.low_speed_wheel_contact,
+        weight=0.5,
+        params={
+            "command_name": "base_velocity",
+            "lin_vel_threshold": 0.2,
+            "ang_vel_threshold": 0.1,
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
     )
     feet_clearance = RewTerm(
         func=mdp.feet_clearance,

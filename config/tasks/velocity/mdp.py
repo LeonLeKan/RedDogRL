@@ -385,8 +385,10 @@ def joint_pos_penalty_except_turn_side_cmd(
     sensor_cfg: SceneEntityCfg | None = SceneEntityCfg("height_scanner_base"),
     terrain_height_threshold: float = 0.06,
     high_terrain_penalty_scale: float = 0.1,
+    low_speed_lin_threshold: float = 0.2,
+    low_speed_ang_threshold: float = 0.1,
 ):
-    """M20 term: disable for pure turn / pure lateral, reduce on high terrain."""
+    """M20 term: disable for pure turn / pure lateral; reduce on high terrain only while moving."""
     reward = _joint_pos_penalty(
         env,
         command_name,
@@ -406,7 +408,17 @@ def joint_pos_penalty_except_turn_side_cmd(
 
     if sensor_cfg is not None:
         high = _small_scan_height(env, sensor_cfg) > terrain_height_threshold
-        reward = reward * torch.where(high, torch.full_like(reward, high_terrain_penalty_scale), torch.ones_like(reward))
+        # Keep the full posture penalty when parked/low-speed on a step; the 0.1 scale is only
+        # meant to free the legs while walking or turning on high terrain.
+        low_speed = (torch.linalg.norm(command[:, :2], dim=1) < low_speed_lin_threshold) & (
+            torch.abs(command[:, 2]) < low_speed_ang_threshold
+        )
+        scale = torch.where(
+            high & ~low_speed,
+            torch.full_like(reward, high_terrain_penalty_scale),
+            torch.ones_like(reward),
+        )
+        reward = reward * scale
     return reward
 
 
@@ -583,6 +595,28 @@ def wheel_contact(env, sensor_cfg: SceneEntityCfg):
     in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
     flat = _terrain_category(env) == 0
     return in_contact.float().mean(dim=1) * flat.float()
+
+
+def low_speed_wheel_contact(
+    env,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    lin_vel_threshold: float = 0.2,
+    ang_vel_threshold: float = 0.1,
+):
+    """Reward four-wheel contact at low speed on non-flat terrain.
+
+    Flat terrain already has ``wheel_contact``.  On stairs/rough this term stops the policy
+    from parking on three wheels (or two) when the command is close to zero.  The gate uses
+    ``|wz| < threshold`` so turn-in-place can still lift a diagonal pair.
+    """
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
+    command = env.command_manager.get_command(command_name)
+    low_speed = torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold
+    no_turn = torch.abs(command[:, 2]) < ang_vel_threshold
+    non_flat = _terrain_category(env) != 0
+    return in_contact.float().mean(dim=1) * (low_speed & no_turn & non_flat).float()
 
 
 def feet_clearance(

@@ -71,8 +71,12 @@
 - `heading_command = true`；stiffness 1.0；`yaw = clamp(1.0 × heading_error, -1, 1)`。
 - 观测缩放 **(2, 2, 1.0)**；heading 模式下 yaw 不乘 0.25。
 - `rel_heading_envs = 1.0`；所有 env 走 heading。
+- 停车桶 `is_standing_env=True`：每步 `(vx, vy, wz)=0`，不再用 heading 控制器保航向。
+- 原地转桶 `vx=vy=0` 但 `is_standing_env=False`，仍保留 `wz`；两者不能按线速度是否为 0 区分。
 - 指令桶、地形限速、奖励/课程见 `design.md` §4。
 - 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
+- 非平地低速四轮接地：`low_speed_wheel_contact` weight 0.5，`norm(cmd_xy)<0.2 && |wz|<0.1`。
+- 台阶 `hipy/knee` 的 0.1 缩放只在行走/转向时生效；停车/低速恢复 1.0。
 
 ## 7. 部署
 

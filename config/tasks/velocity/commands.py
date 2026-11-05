@@ -35,6 +35,9 @@ class RedDogVelocityCommand(CommandTerm):
 
         self.vel_command_b = torch.zeros(self.num_envs, 3, device=self.device)
         self.heading_target = torch.zeros(self.num_envs, device=self.device)
+        # True for the stop bucket only.  Turn-in-place also has vx=vy=0 but must keep its
+        # heading-controller wz, so this flag is set from the sampled bucket, not from vx/vy.
+        self.is_standing_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
         self.terrain_category = self._resolve_terrain_category()
         # Shared with reward terms (wheel contact, stumble).
@@ -178,8 +181,9 @@ class RedDogVelocityCommand(CommandTerm):
             )
             delta = torch.where(mask_combined, side * mag, delta)
 
-        # Stop keeps the current heading (heading target offset 0).
+        # Stop keeps the current heading (heading target offset 0) and is zeroed every step.
         delta = torch.where(mask_stop, torch.zeros_like(delta), delta)
+        self.is_standing_env[ids] = mask_stop
 
         self.vel_command_b[ids, 0] = vx
         self.vel_command_b[ids, 1] = vy
@@ -188,13 +192,14 @@ class RedDogVelocityCommand(CommandTerm):
         self.heading_target[ids] = wrap_to_pi(heading + delta)
 
     def _update_command(self):
-        if not self.cfg.heading_command:
-            # Direct yaw-rate mode is not used by design.md; kept only so the field is honest.
-            return
-        heading_error = wrap_to_pi(self.heading_target - self.robot.data.heading_w)
-        self.vel_command_b[:, 2] = torch.clamp(
-            self.cfg.heading_control_stiffness * heading_error, min=-1.0, max=1.0
-        )
+        if self.cfg.heading_command:
+            heading_error = wrap_to_pi(self.heading_target - self.robot.data.heading_w)
+            self.vel_command_b[:, 2] = torch.clamp(
+                self.cfg.heading_control_stiffness * heading_error, min=-1.0, max=1.0
+            )
+        # A standing robot must not fight heading drift: that wz looks like a turn command to
+        # the policy and activates the rotation-gait rewards.  Turn-in-place is not standing.
+        self.vel_command_b[self.is_standing_env] = 0.0
 
     def __str__(self) -> str:
         return (
