@@ -287,16 +287,26 @@ def track_lin_vel_xy_exp(env, std: float, command_name: str, asset_cfg: SceneEnt
 def track_ang_vel_z_exp(
     env,
     command_name: str,
-    std_small: float = 0.075,
-    std_large: float = 0.5,
-    small_command: float = 0.3,
+    std: float = 0.3,
+    zero_std: float = 0.1,
+    zero_threshold: float = 0.05,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ):
+    """Yaw tracking with a strict zero-command kernel and a smooth turning kernel.
+
+    ``zero_std`` keeps stop/straight yaw drift penalized; ``std`` gives turning
+    commands a gradient even when the robot only turns part of the way.
+    """
     asset: Articulation = env.scene[asset_cfg.name]
-    command = env.command_manager.get_command(command_name)[:, 2]
-    error = torch.square(command - asset.data.root_ang_vel_b.torch[:, 2])
-    std = torch.where(torch.abs(command) <= small_command, torch.full_like(error, std_small), torch.full_like(error, std_large))
-    return torch.exp(-error / std**2)
+    command = env.command_manager.get_command(command_name)
+    yaw_command = command[:, 2]
+    error = torch.square(yaw_command - asset.data.root_ang_vel_b.torch[:, 2])
+    # Keep stop/straight strict, but let a pure-lateral command yaw a little while it
+    # tries to generate sideways motion instead of being forced to hold heading.
+    lateral = torch.abs(command[:, 1]) > 0.1
+    strict = (torch.abs(yaw_command) < zero_threshold) & ~lateral
+    std_t = torch.where(strict, zero_std, std)
+    return torch.exp(-error / std_t**2)
 
 
 def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
@@ -430,6 +440,47 @@ def joint_pos_penalty_except_turn_side_cmd(
         )
         reward = reward * scale
     return reward
+
+
+def high_speed_joint_mirror(
+    env,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    mirror_groups,
+    speed_threshold: float = 1.0,
+    ang_threshold: float = 0.1,
+):
+    """Penalize front/rear posture asymmetry when running straight at high speed.
+
+    redDog's default pose has ``q_front = -q_rear`` on each side, so the sum of the
+    two joint angles is zero at the nominal wheelbase.  At 2 m/s the policy otherwise
+    pulls the rear legs forward (shrinking the wheelbase) and lowers the base; this
+    sign-aware sum is the redDog form of M20's ``joint_mirror`` idea.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    cache_name = "_reddog_front_rear_mirror_ids"
+    cache = getattr(env, cache_name, None)
+    if cache is None:
+        cache = [
+            (
+                asset.find_joints(front_names, preserve_order=True)[0],
+                asset.find_joints(rear_names, preserve_order=True)[0],
+            )
+            for front_names, rear_names in mirror_groups
+        ]
+        setattr(env, cache_name, cache)
+
+    reward = torch.zeros(env.num_envs, device=env.device)
+    for front_ids, rear_ids in cache:
+        diff = asset.data.joint_pos.torch[:, front_ids] + asset.data.joint_pos.torch[:, rear_ids]
+        reward += torch.sum(torch.square(diff), dim=1)
+    reward = reward / len(cache)
+
+    command = env.command_manager.get_command(command_name)
+    gate = (torch.linalg.norm(command[:, :2], dim=1) > speed_threshold) & (
+        torch.abs(command[:, 2]) < ang_threshold
+    )
+    return reward * gate.float()
 
 
 def feet_air_time_ang_z_cmd_M20(

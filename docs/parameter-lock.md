@@ -74,7 +74,10 @@
 - 停车桶 `is_standing_env=True`：每步 `(vx, vy, wz)=0`，不再用 heading 控制器保航向。
 - 原地转桶 `vx=vy=0` 但 `is_standing_env=False`，仍保留 `wz`；两者不能按线速度是否为 0 区分。
 - 指令桶、地形限速、奖励/课程见 `design.md` §4。
+- 原地转 20%，Δψ **±0.1–π**；精度转向 15%，Δψ ±0.1–0.3；高速桶 1/3 直行、1/3 ±0–0.1、1/3 ±0.2–0.5。
+- `track_ang_vel_z_exp` 权重 3.0，**std 0.3**（转向/横移）；**零指令 `|wz|<0.05` 且 `|vy|≤0.1` 时 std 0.1**（停车/直行抗漂移）。M20 用 0.707，这里更强调 0.2 rad/s。
 - 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
+- 高速直行姿态：`high_speed_joint_mirror` weight -0.5，`vx>1.0 && |wz|<0.1`；同侧前后腿 `q_front + q_rear`（默认反号）。
 - 非平地低速四轮接地：`low_speed_wheel_contact` weight 0.5，`norm(cmd_xy)<0.2 && |wz|<0.1`。
 - 台阶 `hipy/knee` 的 0.1 缩放只在行走/转向时生效；停车/低速恢复 1.0。
 - `gait_level` 按 env 地形类别：flat 子地形 = 0，stairs/rough = 全局 `exp(mean-3)` 值；rough 里的 flat 不吃 rotation/air-time 奖励。

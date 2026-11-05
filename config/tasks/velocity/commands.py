@@ -138,7 +138,7 @@ class RedDogVelocityCommand(CommandTerm):
             high = torch.maximum(high, low)
             vx = torch.where(mask_straight, low + torch.rand_like(vx) * (high - low), vx)
 
-        # turn in place: +/- [0.1, 0.5] rad heading offset
+        # turn in place: +/- [0.1, pi] rad heading offset (M20's full yaw range)
         if mask_turn.any():
             mag = cfg.turn_heading[0] + torch.rand_like(vx) * (cfg.turn_heading[1] - cfg.turn_heading[0])
             delta = torch.where(mask_turn, side * mag, delta)
@@ -159,12 +159,18 @@ class RedDogVelocityCommand(CommandTerm):
         if mask_lateral.any():
             vy = torch.where(mask_lateral, (2.0 * torch.rand_like(vy) - 1.0) * lateral_cap, vy)
 
-        # high speed: 1.5-2.0 m/s, heading offset 0 or +/- [0, 0.1] rad
+        # high speed: 1.5-2.0 m/s; one third straight, one third small heading,
+        # one third 0.2-0.5 rad so 2 m/s can be combined with a real turn command.
         if mask_high.any():
             low, high = cfg.high_speed_vx
             vx = torch.where(mask_high, low + torch.rand_like(vx) * (high - low), vx)
-            mag = torch.rand_like(vx) * cfg.high_speed_heading
-            no_turn = torch.rand_like(vx) < 1.0 / 3.0
+            roll = torch.rand_like(vx)
+            small = torch.rand_like(vx) * cfg.high_speed_heading
+            large = cfg.high_speed_turn_heading[0] + torch.rand_like(vx) * (
+                cfg.high_speed_turn_heading[1] - cfg.high_speed_turn_heading[0]
+            )
+            mag = torch.where(roll < 0.5, small, large)
+            no_turn = roll < 1.0 / 3.0
             delta = torch.where(mask_high & ~no_turn, side * mag, delta)
 
         # combined: vx in [0.2, min(2.0, cap)], vy +/- cap (zero at high vx), heading +/- [0.1, 0.5]
@@ -223,18 +229,21 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
 
     rel_stop: float = 0.10
     rel_straight: float = 0.15
-    rel_turn: float = 0.15
-    rel_precision: float = 0.20
+    rel_turn: float = 0.20
+    rel_precision: float = 0.15
     rel_lateral: float = 0.10
     rel_high_speed: float = 0.15
     rel_combined: float = 0.15
 
     straight_vx: tuple[float, float] = (0.5, 2.0)
-    turn_heading: tuple[float, float] = (0.1, 0.5)
+    # M20 samples the full heading range for its pure-yaw bucket; large errors also
+    # exercise the saturated wz=+/-1 region instead of only small corrections.
+    turn_heading: tuple[float, float] = (0.1, math.pi)
     precision_heading: tuple[float, float] = (0.1, 0.3)
     precision_vx: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0)
     high_speed_vx: tuple[float, float] = (1.5, 2.0)
     high_speed_heading: float = 0.1
+    high_speed_turn_heading: tuple[float, float] = (0.2, 0.5)
     combined_vx: tuple[float, float] = (0.2, 2.0)
     combined_heading: tuple[float, float] = (0.1, 0.5)
 

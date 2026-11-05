@@ -218,7 +218,7 @@ class RewardsCfg:
     track_ang_vel_z_exp = RewTerm(
         func=mdp.track_ang_vel_z_exp,
         weight=3.0,
-        params={"command_name": "base_velocity", "std_small": 0.075, "std_large": 0.5, "small_command": 0.3},
+        params={"command_name": "base_velocity", "std": 0.3, "zero_std": 0.1, "zero_threshold": 0.05},
     )
 
     # Root penalties
@@ -278,6 +278,25 @@ class RewardsCfg:
             "sensor_cfg": SceneEntityCfg("height_scanner_base"),
             "low_speed_lin_threshold": 0.2,
             "low_speed_ang_threshold": 0.1,
+        },
+    )
+    # M20 uses joint_mirror on diagonal leg pairs; redDog's default is q_front = -q_rear
+    # on each side, so the sign-aware front/rear sum is the wheelbase-preserving form.
+    # Only high-speed straight commands: turning and stairs need asymmetric leg use.
+    high_speed_joint_mirror = RewTerm(
+        func=mdp.high_speed_joint_mirror,
+        weight=-0.5,
+        params={
+            "command_name": "base_velocity",
+            "asset_cfg": SceneEntityCfg("robot"),
+            "mirror_groups": [
+                (("fl_hipx_joint", "fl_hipy_joint", "fl_knee_joint"),
+                 ("hl_hipx_joint", "hl_hipy_joint", "hl_knee_joint")),
+                (("fr_hipx_joint", "fr_hipy_joint", "fr_knee_joint"),
+                 ("hr_hipx_joint", "hr_hipy_joint", "hr_knee_joint")),
+            ],
+            "speed_threshold": 1.0,
+            "ang_threshold": 0.1,
         },
     )
 

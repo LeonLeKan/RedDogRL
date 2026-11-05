@@ -24,6 +24,9 @@
 | `gait_level` 缩放哪些项 | §4.7 写“缩放 air-time/rotation/feet_slide” | 只缩放 `feet_air_time_ang_z_M20`、`rotation_gait_status`、`rotation_gait_symmetry`、`feet_slide_ang_z_cmd` | 严格按 §4.7；M20 还缩放 action_rate/torque/contact 等，但文档没有列，代码不扩大 |
 | 平地任务的 `gait_level` | §4.7 “平地≈0” | 平地任务没有地形课程，`gait_level` 恒为 0 | 平地不需要“强制迈步”；旋转靠 `track_ang` 和轮差速，不依赖 rotation gait |
 | rough 内 flat 子地形的 `gait_level` | §4.7 写“平地≈0”，但 M20 rough 没有 flat | `gait_level_tensor` 按 env 地形类别：flat→0，stairs/rough→全局值 | M20 用 flat/rough 两个任务；红狗 rough 含 18% flat，全局 gait_level=1 会让 flat 也拿 rotation/air-time 奖励。实测平地低速抬左前轮，根因是这一层缺失 |
+| 转弯命令范围 | §4.3 原写 Δψ ±0.1–0.5 | 原地转 20%，Δψ **±0.1–π**；高速桶 1/3 给 Δψ 0.2–0.5 | M20 的纯偏航桶采样完整 heading；原 ±0.5 只能训练小修正，play 中连续 Q/E 或大航向误差会进入未训练的 `wz=1` 区域。实测 0.2 rad/s 指令下策略转约 0.5 rad 后停住 |
+| yaw 跟踪 std | §4.4 原建议小指令 0.05–0.1 / 大指令 0.5 | 转向/横移 `std=0.3`；`\|wz\|<0.05 && \|vy\|≤0.1` 时 `zero_std=0.1` | 0.075 让 0.2 rad/s 指令下“完全不转”和“转对”的奖励差接近零；0.3 对部分转动有梯度；纯横移允许小幅 yaw，否则轮式底盘没有侧滑空间；停车/直行仍用 0.1 抗漂移 |
+| 高速姿态 | M20 没有轴距项，只有 `joint_mirror` 对角对 | 新增 `high_speed_joint_mirror`，-0.5；同侧前后腿 `q_front+q_rear`，`vx>1.0 && \|wz\|<0.1` 时生效 | 实测 2 m/s 直行：base z 0.4755→0.439，后腿偏离默认姿态、左右轮心 x 不对称；红狗默认同侧前后腿反号，所以用符号感知的前后和，等价于约束轴距。M20 的 `fl↔hr` 对角差在红狗上不能用（§1.4） |
 | `base_height` 的台阶处理 | §4.4 “台阶上地形相对/关闭” | 始终使用 3×3 小 scanner 的地形相对高度，deadband 0.04 | 地形相对比按任务切换更连续；deadband 保证 3 cm 左右的 PD 静差不受罚 |
 | 终止去抖 | §4.5 “加 0.05–0.1 s 去抖” | bad_orientation 0.05 s，low_height 0.1 s，base_contact 直接用 contact sensor 的 `current_contact_time > 0.15 s` | contact sensor 已经维护连续接触时间，不需要再加一层缓冲 |
 | terminal target | §3.2 “reset 时不能拿新 episode 的帧” | 打开 `compute_final_obs=True`，训练循环在 `(terminated \| time_outs).any()` 时用 `extras["final_obs"]` 作为 `o_{t+1}` | IsaacLab 3.0 的 same-step autoreset 会在返回前 reset；`final_obs` 是 `_reset_idx` 之前的末状态。非终止 env 的 final_obs 与返回 obs 在 target 用到的维度上相同 |
@@ -49,8 +52,8 @@
 | §3.3 | ONNX 只含 encoder+actor | `export_onnx.py` | 一致 |
 | §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
 | §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.10/0.30；max_init 0–2；curriculum | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10，归一化后落在文档区间 |
-| §4.3 | 七类桶 10/15/15/20/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，vx≥1.0 时 vy=0 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；参考 M20/HIMLoco 的 vx+vy 同时采样；停车桶每步清零，原地转保留 `wz` |
-| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 原表权重逐项一致；新增 `low_speed_wheel_contact`（0.5，非平地，P0）；`joint_mirror` 未实现（文档要求去掉） |
+| §4.3 | 七类桶 10/15/20/15/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，vx≥1.0 时 vy=0；原地转 Δψ 0.1–π；高速 1/3 转向 0.2–0.5 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；高速转向和原 M20 纯偏航的大 heading 对齐 |
+| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 原表权重逐项一致；新增 `low_speed_wheel_contact`（0.5，非平地，P0）和 `high_speed_joint_mirror`（-0.5，高速直行）；`track_ang_vel_z_exp` 改为转向 std 0.3 / 零指令 std 0.1；M20 的 fl↔hr 对角 `joint_mirror` 仍未直接用 |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
 | §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
 | §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 一致；构造阶段首次 reset 不更新等级，避免坐标系未对齐时误加一级；gait_level 按 env 地形类别覆盖，flat=0 |
@@ -85,4 +88,6 @@
 - P0 命令：直接置 `is_standing_env=True` 后 `_update_command` 输出 `[0,0,0]`；置 False、heading 目标 +0.5 rad 时输出 `[0,0,0.5]`，停车与原地转已分开。
 - P0 训练冒烟：`train.py --num_envs 2 --max_iterations 2` 正常退出；`Reward Manager` 中已注册 `low_speed_wheel_contact`。
 - per-env gait：`gait_level=1`、地形类别 `[0,1,2,0]` 时 `gait_level_tensor` 输出 `[0,1,1,0]`；训练冒烟正常退出。
+- 转弯/高速姿态改动：桶比例和 `turn_heading=(0.1, pi)`、`high_speed_turn_heading=(0.2, 0.5)` 校验通过；`high_speed_joint_mirror` 注册成功；`train.py --num_envs 2 --max_iterations 1` 正常退出。
+- 旧模型实测：2 m/s 直行 base z 0.439、后腿偏离默认姿态；0.2 rad/s 连续指令转约 0.5 rad 后停住，横向 0.4 m/s 指令下实际侧向速度接近 0。
 - ONNX：导出图 IO 为 `[batch,354]→[batch,16]`；ONNXRuntime 与 torch 前向 max diff ≈ 1.5e-7。
