@@ -288,25 +288,54 @@ def track_ang_vel_z_exp(
     env,
     command_name: str,
     std: float = 0.3,
+    active_std: float = 0.1,
     zero_std: float = 0.1,
     zero_threshold: float = 0.05,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ):
-    """Yaw tracking with a strict zero-command kernel and a smooth turning kernel.
+    """Track the active K204 yaw-rate input, then settle the heading target.
 
-    ``zero_std`` keeps stop/straight yaw drift penalized; ``std`` gives turning
-    commands a gradient even when the robot only turns part of the way.
+    During the filtered yaw-rate hold, the direct rate target gives the policy a clear
+    gradient for producing real body yaw. Once the input expires, use the deployment
+    heading-error command so the robot can settle its heading.
     """
     asset: Articulation = env.scene[asset_cfg.name]
     command = env.command_manager.get_command(command_name)
-    yaw_command = command[:, 2]
+    term = env.command_manager.get_term(command_name)
+    active_rate = getattr(term, "filtered_yaw_rate", torch.zeros_like(command[:, 2]))
+    rate_active = getattr(term, "yaw_rate_timer", torch.zeros_like(command[:, 2])) > 0.0
+    yaw_command = torch.where(rate_active, active_rate, command[:, 2])
     error = torch.square(yaw_command - asset.data.root_ang_vel_b.torch[:, 2])
     # Keep stop/straight strict, but let a pure-lateral command yaw a little while it
     # tries to generate sideways motion instead of being forced to hold heading.
     lateral = torch.abs(command[:, 1]) > 0.1
     strict = (torch.abs(yaw_command) < zero_threshold) & ~lateral
-    std_t = torch.where(strict, zero_std, std)
+    std_t = torch.where(rate_active, active_std, torch.where(strict, zero_std, std))
     return torch.exp(-error / std_t**2)
+
+
+def command_gait_level(
+    env,
+    command_name: str,
+    lin_threshold: float = 0.5,
+    yaw_threshold: float = 0.1,
+    side_threshold: float = 0.1,
+) -> torch.Tensor:
+    """Enable the existing lift gait only for commands that need it.
+
+    Flat walking keeps the M20 gait curriculum disabled. Pure turning and lateral
+    commands are the explicit exception, while stairs and rough terrain retain the
+    terrain curriculum value.
+    """
+    level = gait_level_tensor(env)
+    command = env.command_manager.get_command(command_name)
+    turn = (torch.linalg.norm(command[:, :2], dim=1) < lin_threshold) & (
+        torch.abs(command[:, 2]) > yaw_threshold
+    )
+    side = (torch.abs(command[:, 1]) > side_threshold) & (
+        torch.linalg.norm(torch.stack((command[:, 0], command[:, 2]), dim=1), dim=1) < lin_threshold
+    )
+    return torch.maximum(level, (turn | side).float())
 
 
 def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
@@ -514,8 +543,10 @@ def feet_air_time_ang_z_cmd_M20(
     state["ground_height"] = torch.where(in_contact, foot_height, ground_height)
     state["max_air_height"] = torch.where(in_contact, foot_height, max_air_height)
 
-    reward *= torch.abs(env.command_manager.get_command(command_name)[:, 2]) > cmd_threshold
-    return reward * gait_level_tensor(env)
+    command = env.command_manager.get_command(command_name)
+    lift_cmd = (torch.abs(command[:, 2]) > cmd_threshold) | (torch.abs(command[:, 1]) > cmd_threshold)
+    reward *= lift_cmd
+    return reward * command_gait_level(env, command_name)
 
 
 def rotation_gait_status(
@@ -546,7 +577,7 @@ def rotation_gait_status(
     pattern_a = group_a_contact.all(dim=1).float() * (mean_z_b - mean_z_a > target_height).float()
     pattern_b = group_b_contact.all(dim=1).float() * (mean_z_a - mean_z_b > target_height).float()
     reward = torch.maximum(pattern_a, pattern_b) * gate.float()
-    return reward * gait_level_tensor(env)
+    return reward * command_gait_level(env, command_name)
 
 
 class RotationGaitSymmetry(ManagerTermBase):
@@ -595,7 +626,7 @@ class RotationGaitSymmetry(ManagerTermBase):
         )
         if not self.buffer_filled:
             reward = reward * (self.buffer_idx / self.buffer_size)
-        return reward * gate.float() * gait_level_tensor(env)
+        return reward * gate.float() * command_gait_level(env, command_name)
 
 
 def _feet_slide(env, sensor_cfg: SceneEntityCfg, asset_cfg: SceneEntityCfg) -> torch.Tensor:
@@ -626,7 +657,7 @@ def feet_slide_ang_z_cmd(
     gate = (torch.linalg.norm(command[:, :2], dim=1) < cmd_lin_threshold) & (
         torch.abs(command[:, 2]) > cmd_ang_threshold
     )
-    return reward * gate.float() * gait_level_tensor(env)
+    return reward * gate.float() * command_gait_level(env, command_name)
 
 
 def contact_forces(env, threshold: float, sensor_cfg: SceneEntityCfg):
@@ -650,34 +681,21 @@ def bad_orientation_penalty(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("rob
     return bad.float()
 
 
-def wheel_contact(env, sensor_cfg: SceneEntityCfg):
-    """+0.1..0.5 only on flat terrain: all four wheels on the ground."""
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
-    flat = _terrain_category(env) == 0
-    return in_contact.float().mean(dim=1) * flat.float()
-
-
-def low_speed_wheel_contact(
+def wheel_contact(
     env,
     command_name: str,
     sensor_cfg: SceneEntityCfg,
-    lin_vel_threshold: float = 0.2,
-    ang_vel_threshold: float = 0.1,
+    yaw_threshold: float = 0.1,
+    side_threshold: float = 0.1,
 ):
-    """Reward four-wheel contact at low speed on non-flat terrain.
-
-    Flat terrain already has ``wheel_contact``.  On stairs/rough this term stops the policy
-    from parking on three wheels (or two) when the command is close to zero.  The gate uses
-    ``|wz| < threshold`` so turn-in-place can still lift a diagonal pair.
-    """
+    """Reward wheel support except when a lift gait is requested."""
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
     in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
     command = env.command_manager.get_command(command_name)
-    low_speed = torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold
-    no_turn = torch.abs(command[:, 2]) < ang_vel_threshold
-    non_flat = _terrain_category(env) != 0
-    return in_contact.float().mean(dim=1) * (low_speed & no_turn & non_flat).float()
+    lift_command = (torch.abs(command[:, 2]) > yaw_threshold) | (
+        torch.abs(command[:, 1]) > side_threshold
+    )
+    return in_contact.float().mean(dim=1) * (~lift_command).float()
 
 
 def feet_clearance(

@@ -218,7 +218,13 @@ class RewardsCfg:
     track_ang_vel_z_exp = RewTerm(
         func=mdp.track_ang_vel_z_exp,
         weight=3.0,
-        params={"command_name": "base_velocity", "std": 0.3, "zero_std": 0.1, "zero_threshold": 0.05},
+        params={
+            "command_name": "base_velocity",
+            "std": 0.3,
+            "active_std": 0.1,
+            "zero_std": 0.1,
+            "zero_threshold": 0.05,
+        },
     )
 
     # Root penalties
@@ -366,15 +372,10 @@ class RewardsCfg:
     wheel_contact = RewTerm(
         func=mdp.wheel_contact,
         weight=0.3,
-        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True)},
-    )
-    low_speed_wheel_contact = RewTerm(
-        func=mdp.low_speed_wheel_contact,
-        weight=0.5,
         params={
             "command_name": "base_velocity",
-            "lin_vel_threshold": 0.2,
-            "ang_vel_threshold": 0.1,
+            "yaw_threshold": 0.1,
+            "side_threshold": 0.1,
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
         },
     )
