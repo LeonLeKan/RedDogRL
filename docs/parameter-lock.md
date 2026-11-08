@@ -68,8 +68,8 @@
 
 ## 6. 指令
 
-- `heading_command = true`；stiffness 1.0；`yaw = clamp(1.0 × heading_error, -1, 1)`。
-- 观测缩放 **(2, 2, 1.0)**；heading 模式下 yaw 不乘 0.25。
+- `heading_command = false`；Q/E 直接输出平滑 yaw-rate，最大 ±0.2 rad/s，0.5 Hz 低通。
+- 观测缩放 **(2, 2, 1.0)**；yaw command 直接使用平滑后的角速度。
 - `rel_heading_envs = 1.0`；所有 env 走 heading。
 - 停车桶 `is_standing_env=True`：每步 `(vx, vy, wz)=0`，不再用 heading 控制器保航向。
 - 原地转桶 `vx=vy=0` 但 `is_standing_env=False`，仍保留 `wz`；两者不能按线速度是否为 0 区分。

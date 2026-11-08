@@ -164,7 +164,7 @@ class SceneCfg(InteractiveSceneCfg):
 class CommandsCfg:
     base_velocity = RedDogVelocityCommandCfg(
         resampling_time_range=(10.0, 10.0),
-        heading_command=True,
+        heading_command=False,
         heading_control_stiffness=1.0,
     )
 

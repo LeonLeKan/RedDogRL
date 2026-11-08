@@ -20,7 +20,7 @@
 | PPO | **24 steps/env**、5 epochs、4 minibatches、lr 1e-3、KL 0.01、entropy 0.003 | 锁定 |
 | 执行器 | kp 80 / kd 2 / 轮 0.6；76.4 N·m / 12.57 rad/s；21.6 / 79.3 | 锁定 |
 | 动作 | 每腿 4 维；scale 0.125/0.25/0.25/5.0；clip ±100 | 锁定 |
-| 指令 | heading 模式，stiffness 1.0，clamp ±1；K204 yaw-rate 输入（0.5 Hz 低通 + heading target 积分）；观测缩放 (2, 2, 1.0)；含 10% 纯横移、前进/后退（后退 ≤1.0），vy ≤0.4 | 锁定 |
+| 指令 | 直接 yaw-rate 模式；Q/E 角速度经 0.5 Hz 低通后直接进入策略；观测缩放 (2, 2, 1.0)；含 10% 纯横移、前进/后退（后退 ≤1.0），vy ≤0.4 | 锁定 |
 | 控制 | 50 Hz，6 帧历史，phase 0.5 s | 锁定 |
 | 奖励 | M20 轮式奖励为底，做 8 处适配；台阶前向补充 clearance/stumble | 建议 |
 | 课程 | M20 的 terrain_levels + gait_level + 固定指令桶（含纯横移）；新增地形限速 | 建议 |
@@ -132,12 +132,9 @@
 
 ### 2.4 heading 指令
 
-- `heading_command = true`，`heading_control_stiffness = 1.0`。
-- 每步：`yaw_cmd = clamp(1.0 × (heading_target - heading), -1, 1)`。
-- `heading_target` 不是采样后固定不变：K204 的键盘/摇杆先给 yaw-rate 输入（0.8 rad/s 上限，0.5 Hz 低通），每步 `heading_target += filtered_yaw * dt`；松键/超时后目标锁存。训练命令生成和 `play.py` Q/E 都按这个语义。
-- 观测里的 yaw 就是这个 clamp 后的值；**不要乘 0.25**（K204 runner 在 heading 分支覆盖了 yaw，0.25 只用于 vx/vy）。
-- `rel_heading_envs = 1.0`；所有 env 都走 heading。
-- 旧 ONNX 实测：0.2 rad/s 斜坡跟踪到 0.178–0.194，误差 0.043–0.046，支持 yaw 缩放 1.0。
+- `heading_command = false`；Q/E 角速度经 0.5 Hz 低通后直接作为 yaw command。
+- 松键后低通输出自然衰减到 0，不再积分或锁存 heading target。
+- 观测里的 yaw 是平滑后的直接角速度，缩放为 1.0。
 
 ### 2.5 与旧 ONNX 的核对
 
@@ -221,7 +218,7 @@
 - 训练用金字塔台阶；评估另做直楼梯（10 级、0.10/0.30）。
 - 地形课程 `curriculum=True`；从头训练 `max_init_terrain_level=0–2`；从旧模型续训 3–5（M20/HIMLoco 默认 5 是 warm start，不算课程本身）。
 
-### 4.3 指令桶（K204 heading 模式）
+### 4.3 指令桶（K204 直接角速度模式）
 
 K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 → 0.5 Hz 低通 → 每步积分进 heading target**。目标在按键期间持续前进，松键后锁存，heading 控制器再把剩余误差平滑收掉。训练桶也用这个语义。
 
@@ -237,7 +234,7 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 
 - 指令重采样 10 s。yaw-rate 只在保持时间内有效；超时后目标锁存，`wz` 由 heading 控制器自然收敛，和 K204 松键一致。
 - **后退**：直行和组合桶各有一半采样负 vx；前进上限 2.0 m/s，后退按 K204 S 键的 **1.0 m/s** 上限（stairs/rough 再受地形 cap）。后退也会和 yaw-rate、组合 vy 同时出现；精度/高速桶只保留前进。
-- **K204 参考**：`keyboard_interface.hpp` 的 `heading_target_scale_ += filtered_yaw_ * dt`，`max_yaw_=0.8`，yaw 低通 **0.5 Hz**；`k204_policy_runner.hpp` 再算 `yaw_cmd = clip(1.0 * wrap(target-current), ±1)`。训练在 50 Hz 控制步上复刻同一链路，因此观测仍然只有 `wz`。
+- **K204 参考**：`keyboard_interface.hpp` 输出经 **0.5 Hz** 低通的直接 yaw-rate，`max_yaw_=0.2`；runner 直接将该值送入策略，不再计算 heading error。训练在 50 Hz 控制步复刻同一低通链路。
 - vy 上限按地形取 **flat 0.4 / stairs 0.2 / rough 0.3 m/s**；纯横移和组合桶都按这个上限采样。
 - 停车桶 `is_standing_env=True`，每步把 `vx/vy/wz` 全部清零。原地转桶虽然 `vx=vy=0`，但 `is_standing_env=False`，仍保留 heading 控制器的 `wz`；两者不能只靠线速度是否为 0 区分。
 - **vx 与 vy 同时存在**：组合桶同时采样 vx、vy、yaw rate；纯横移桶只有 vy。参考项目里 M20 的 normal bucket（剩余 56%）先同时采样 vx/vy/yaw，只有 2% 纯 y、2% 纯 x；HIMLoco 每个 env 都同时采样 vx/vy，并在 `|vx| ≥ 1.0` 时把 vy 置 0。红狗采用同样的“高速不叠横移”规则。
@@ -420,7 +417,7 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 7. 6 帧、newest 在 head；q16 的 4 个轮位置为 0。
 8. 相位 0.5 s，每 episode 重置。
 9. 动作顺序：每腿 hipx/hipy/knee/wheel；前 3 位置、第 4 轮速。
-10. 控制 0.02 s；heading 模式 stiffness 1.0、clamp ±1。
+10. 控制 0.02 s；直接 yaw-rate 模式，Q/E 最大 ±0.2 rad/s，0.5 Hz 低通。
 
 ### 7.2 导出
 
