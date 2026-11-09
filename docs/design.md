@@ -234,9 +234,9 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 
 - 指令重采样 10 s。yaw-rate 只在保持时间内有效；超时后目标锁存，`wz` 由 heading 控制器自然收敛，和 K204 松键一致。
 - **后退**：直行和组合桶各有一半采样负 vx；前进上限 2.0 m/s，后退按 K204 S 键的 **1.0 m/s** 上限（stairs/rough 再受地形 cap）。后退也会和 yaw-rate、组合 vy 同时出现；精度/高速桶只保留前进。
-- **K204 参考**：`keyboard_interface.hpp` 输出经 **0.5 Hz** 低通的直接 yaw-rate，`max_yaw_=0.2`；runner 直接将该值送入策略，不再计算 heading error。训练在 50 Hz 控制步复刻同一低通链路。
+- **heading 控制**：`play.py` 的 Q/E yaw-rate 输入经 **0.5 Hz** 低通并积分到 heading target；训练原地转桶使用 `±0.1–0.8 rad/s`、保持 1–2.5 s，runner 根据 heading error 生成 yaw command。
 - vy 上限按地形取 **flat 0.4 / stairs 0.2 / rough 0.3 m/s**；纯横移和组合桶都按这个上限采样。
-- 停车桶 `is_standing_env=True`，每步把 `vx/vy/wz` 全部清零。原地转桶虽然 `vx=vy=0`，但 `is_standing_env=False`，仍保留 heading 控制器的 `wz`；两者不能只靠线速度是否为 0 区分。
+- 停车桶 `is_standing_env=True`，每步把 `vx/vy/wz` 全部清零。原地转桶虽然 `vx=vy=0`，但 `is_standing_env=False`，仍保留 heading controller 的 `wz`；两者不能只靠线速度是否为 0 区分。
 - **vx 与 vy 同时存在**：组合桶同时采样 vx、vy、yaw rate；纯横移桶只有 vy。参考项目里 M20 的 normal bucket（剩余 56%）先同时采样 vx/vy/yaw，只有 2% 纯 y、2% 纯 x；HIMLoco 每个 env 都同时采样 vx/vy，并在 `|vx| ≥ 1.0` 时把 vy 置 0。红狗采用同样的“高速不叠横移”规则。
 - 桶的比例来自 **M20 的固定比例采样**（零速/纯偏航/纯 x/y）；M20 的 `rel_only_ang_z_envs` 在 heading 模式下是固定目标，红狗按 K204 改成 **yaw-rate 桶**；**纯横移桶、精度桶和高速桶是红狗新增**。
 - 原地转不再用固定 ±π 目标，而是 **±0.1–0.8 rad/s 持续 1–2.5 s**：目标持续前进，策略会看到饱和 `wz=±1` 的连续转向；松键后目标锁存，避免阶跃。

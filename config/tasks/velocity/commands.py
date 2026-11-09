@@ -130,6 +130,7 @@ class RedDogVelocityCommand(CommandTerm):
         )
         alpha = 1.0 - math.exp(-2.0 * math.pi * self.cfg.yaw_rate_cutoff_hz * dt)
         self.filtered_yaw_rate += alpha * (active - self.filtered_yaw_rate)
+        self.heading_target[:] = wrap_to_pi(self.heading_target + self.filtered_yaw_rate * dt)
         self.yaw_rate_timer[:] = torch.clamp(self.yaw_rate_timer - dt, min=0.0)
 
     def _resample_command(self, env_ids: Sequence[int] | slice):
@@ -254,8 +255,6 @@ class RedDogVelocityCommand(CommandTerm):
             self.vel_command_b[:, 2] = torch.clamp(
                 self.cfg.heading_control_stiffness * heading_error, min=-1.0, max=1.0
             )
-        else:
-            self.vel_command_b[:, 2] = self.filtered_yaw_rate
         # A standing robot must not fight heading drift: that wz looks like a turn command to
         # the policy and activates the rotation-gait rewards.  Turn-in-place is not standing.
         self.vel_command_b[self.is_standing_env] = 0.0
@@ -277,7 +276,7 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     class_type: type = RedDogVelocityCommand
 
     asset_name: str = "robot"
-    heading_command: bool = False
+    heading_command: bool = True
     heading_control_stiffness: float = 1.0
 
     rel_stop: float = 0.10
@@ -289,15 +288,16 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     rel_combined: float = 0.15
 
     straight_vx: tuple[float, float] = (0.5, 2.0)
-    # Direct yaw-rate command after 0.5 Hz smoothing. The deployment keyboard uses +/-0.2 rad/s.
-    turn_yaw_rate: tuple[float, float] = (0.05, 0.2)
-    precision_yaw_rate: tuple[float, float] = (0.05, 0.1)
+    # Direct yaw-rate command after 0.5 Hz smoothing. Training uses a wider range so
+    # the policy sees a clear turning signal, while play can use the safer +/-0.2 subset.
+    turn_yaw_rate: tuple[float, float] = (0.1, 0.8)
+    precision_yaw_rate: tuple[float, float] = (0.1, 0.3)
     precision_vx: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0)
     high_speed_vx: tuple[float, float] = (1.5, 2.0)
-    high_speed_small_yaw_rate: tuple[float, float] = (0.02, 0.05)
-    high_speed_turn_yaw_rate: tuple[float, float] = (0.05, 0.1)
+    high_speed_small_yaw_rate: tuple[float, float] = (0.05, 0.1)
+    high_speed_turn_yaw_rate: tuple[float, float] = (0.1, 0.3)
     combined_vx: tuple[float, float] = (0.2, 2.0)
-    combined_yaw_rate: tuple[float, float] = (0.05, 0.15)
+    combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
     backward_speed_limit: float = 1.0
     yaw_rate_duration: tuple[float, float] = (1.0, 2.5)
     yaw_rate_cutoff_hz: float = 0.5

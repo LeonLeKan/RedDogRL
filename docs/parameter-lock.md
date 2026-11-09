@@ -68,7 +68,7 @@
 
 ## 6. 指令
 
-- `heading_command = false`；Q/E 直接输出平滑 yaw-rate，最大 ±0.2 rad/s，0.5 Hz 低通。
+- `heading_command = true`；Q/E yaw-rate 经 0.5 Hz 低通并积分到 heading target；训练原地转桶 ±0.1–0.8 rad/s，保持 1–2.5 s。
 - 观测缩放 **(2, 2, 1.0)**；yaw command 直接使用平滑后的角速度。
 - `rel_heading_envs = 1.0`；所有 env 走 heading。
 - 停车桶 `is_standing_env=True`：每步 `(vx, vy, wz)=0`，不再用 heading 控制器保航向。
@@ -77,7 +77,7 @@
 - K204 转向语义：yaw-rate 输入，0.5 Hz 低通，保持 1–2.5 s，积分进 heading target；松键/超时后目标锁存。
 - 原地转 20%，yaw rate **±0.1–0.8**；精度转向 15%，yaw rate ±0.1–0.3；高速桶 1/3 直行、1/3 ±0.05–0.1、1/3 ±0.1–0.3；组合桶 ±0.1–0.5。
 - 后退：直行/组合桶各一半负 vx；前进上限 2.0、后退上限 **1.0 m/s**（K204 S 键），再受地形 cap；精度/高速桶只前进。
-- `track_ang_vel_z_exp` 权重 3.0，**std 0.3**（转向/横移）；**零指令 `|wz|<0.05` 且 `|vy|≤0.1` 时 std 0.1**（停车/直行抗漂移）。M20 用 0.707，这里更强调 0.2 rad/s。
+- `track_ang_vel_z_exp` 权重 3.0，active yaw-rate std 0.15；**零指令 `|wz|<0.05` 且 `|vy|≤0.1` 时 std 0.1**（停车/直行抗漂移）。
 - 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
 - 高速直行姿态：`high_speed_joint_mirror` weight -0.5，`vx>1.0 && |wz|<0.1`；同侧前后腿 `q_front + q_rear`（默认反号）。
 - 非平地低速四轮接地：`low_speed_wheel_contact` weight 0.5，`norm(cmd_xy)<0.2 && |wz|<0.1`。

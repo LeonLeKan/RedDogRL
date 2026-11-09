@@ -15,10 +15,9 @@ The viewport camera follows the robot; Alt+LMB orbits around it and the wheel zo
 RMB looks around in place and MMB pans (Isaac Sim viewport defaults).
 
 ``--manual`` replaces random command sampling with keyboard setpoints: W/S adjust
-``vx`` by 0.2, A/D adjust ``vy`` by 0.1, and Q/E hold a direct yaw-rate input
-(0.2 rad/s max, 0.5 Hz low-pass). SPACE stops the robot. At zero ``vx/vy/yaw input``
-the manual command is treated as standing and ``wz`` is zeroed, matching the training
-stop bucket.
+``vx`` by 0.2, A/D adjust ``vy`` by 0.1, and Q/E hold a smoothed yaw-rate input
+(0.8 rad/s max, 0.5 Hz low-pass integrated into the heading target). SPACE stops and
+holds the current heading. Releasing Q/E also locks the target to the current heading.
 Digits 1-6 select flat/stairs_up/stairs_down/boxes/rough/slopes, UP/DOWN change
 the terrain difficulty level, and R resets the robot on the current tile.
 """
@@ -261,6 +260,7 @@ class ManualKeyboard:
 
         self.command = [0.0, 0.0]
         self.yaw_rate = 0.0
+        self.request_heading_hold = False
         self.request_terrain = None
         self.request_reset = False
         self._held = set()
@@ -288,6 +288,8 @@ class ManualKeyboard:
             self._last_release[name] = time.monotonic()
             if name in ("Q", "E"):
                 self._update_yaw_rate()
+                if abs(self.yaw_rate) < 1e-6:
+                    self.request_heading_hold = True
             return True
         # X11 auto-repeat emits a RELEASE/PRESS pair every ~33 ms.  Re-add the key on
         # the repeat PRESS, but do not run the one-shot command increment again.
@@ -316,7 +318,8 @@ class ManualKeyboard:
             self._held.discard("Q")
             self._held.discard("E")
             self.yaw_rate = 0.0
-            print("[MANUAL] stop")
+            self.request_heading_hold = True
+            print("[MANUAL] stop (hold heading)")
         elif name == "R":
             self.request_reset = True
             return True
@@ -336,9 +339,9 @@ class ManualKeyboard:
     def _update_yaw_rate(self) -> None:
         rate = 0.0
         if "Q" in self._held:
-            rate += 0.2
+            rate += 0.8
         if "E" in self._held:
-            rate -= 0.2
+            rate -= 0.8
         self.yaw_rate = rate
 
     def close(self) -> None:
@@ -430,7 +433,7 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
             keyboard = ManualKeyboard()
             keyboard.command = list(initial_command)
             print("  keyboard   : click viewport first | W/S vx | A/D vy | Q/E hold to turn | SPACE stop | R reset")
-            print("               Q/E uses direct yaw rate: 0.2 rad/s max, 0.5 Hz smoothing")
+            print("               Q/E uses heading target: 0.8 rad/s max, 0.5 Hz smoothing")
             print("               1 flat  2 stairs_up  3 stairs_down  4 boxes  5 rough  6 slopes | UP/DOWN level")
         else:
             print("  keyboard   : disabled in headless mode")
@@ -447,12 +450,16 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         yaw_rate = keyboard.yaw_rate if keyboard is not None else 0.0
         command_term.yaw_rate_cmd[:] = yaw_rate
         command_term.yaw_rate_timer[:] = 1.0e9 if abs(yaw_rate) > 1e-6 else 0.0
+        if keyboard is not None and keyboard.request_heading_hold and abs(yaw_rate) < 1e-6:
+            command_term.heading_target[:] = robot.data.heading_w
+            keyboard.request_heading_hold = False
         parked = (
             abs(values[0]) < 1e-6
             and abs(values[1]) < 1e-6
             and abs(yaw_rate) < 1e-6
         )
-        command_term.is_standing_env[:] = parked
+        heading_error = wrap_to_pi(command_term.heading_target - robot.data.heading_w)
+        command_term.is_standing_env[:] = (torch.abs(heading_error) < 0.05) if parked else False
         command_term._update_command()
 
     env_ids = torch.arange(env.num_envs, device=env.device)
@@ -470,6 +477,9 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
     command = env.command_manager.get_command("base_velocity")
     if MANUAL_COMMAND:
         update_manual()
+        # Reset computes observations before the manual command is written. Recompute the
+        # policy observation so the first HIM frame uses the same command semantics as training.
+        obs = env.observation_manager.compute(update_history=True)
     for step in range(args_cli.num_steps):
         if MANUAL_COMMAND:
             update_manual()

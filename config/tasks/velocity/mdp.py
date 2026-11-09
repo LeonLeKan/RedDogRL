@@ -288,7 +288,7 @@ def track_ang_vel_z_exp(
     env,
     command_name: str,
     std: float = 0.3,
-    active_std: float = 0.1,
+    active_std: float = 0.15,
     zero_std: float = 0.1,
     zero_threshold: float = 0.05,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
