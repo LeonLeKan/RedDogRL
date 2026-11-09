@@ -20,7 +20,7 @@
 | PPO | **24 steps/env**、5 epochs、4 minibatches、lr 1e-3、KL 0.01、entropy 0.003 | 锁定 |
 | 执行器 | kp 80 / kd 2 / 轮 0.6；76.4 N·m / 12.57 rad/s；21.6 / 79.3 | 锁定 |
 | 动作 | 每腿 4 维；scale 0.125/0.25/0.25/5.0；clip ±100 | 锁定 |
-| 指令 | 直接 yaw-rate 模式；Q/E 角速度经 0.5 Hz 低通后直接进入策略；观测缩放 (2, 2, 1.0)；含 10% 纯横移、前进/后退（后退 ≤1.0），vy ≤0.4 | 锁定 |
+| 指令 | heading 模式；Q/E 角速度经 0.5 Hz 低通后积分到连续 heading target，再由 heading controller 输出 ≤0.8 rad/s；观测缩放 (2, 2, 1.0)；含 10% 纯横移、前进/后退（后退 ≤1.0），vy ≤0.4 | 锁定 |
 | 控制 | 50 Hz，6 帧历史，phase 0.5 s | 锁定 |
 | 奖励 | M20 轮式奖励为底，做 8 处适配；台阶前向补充 clearance/stumble | 建议 |
 | 课程 | M20 的 terrain_levels + gait_level + 固定指令桶（含纯横移）；新增地形限速 | 建议 |
@@ -132,9 +132,9 @@
 
 ### 2.4 heading 指令
 
-- `heading_command = false`；Q/E 角速度经 0.5 Hz 低通后直接作为 yaw command。
-- 松键后低通输出自然衰减到 0，不再积分或锁存 heading target。
-- 观测里的 yaw 是平滑后的直接角速度，缩放为 1.0。
+- `heading_command = true`；Q/E 角速度经 0.5 Hz 低通后积分到连续 heading target，再由 heading controller 输出有上限的 yaw command。
+- 松键后目标锁存到当前航向，避免释放时的过冲。
+- 观测里的 yaw 是有上限的 heading-controller 输出，缩放为 1.0；活动 yaw-rate 只作为跟踪奖励的训练目标。
 
 ### 2.5 与旧 ONNX 的核对
 
@@ -213,7 +213,7 @@
 | slopes | 0.10 | `HfPyramidSlopedTerrainCfg`，0–0.20 |
 
 - 地形类型/比例以 **M20 的 `ROUGH_TERRAINS_CFG`** 为底；HIMLoco 提供台阶比例/尺寸（0.05+0.18d、0.30）；**flat 是红狗新增**（M20 的 rough 没有 flat，但 2 m/s 需要平地）。
-- 因为 rough 里混入了 flat，`gait_level` 必须按 env 的地形类别覆盖：**flat 子地形恒为 0，stairs/rough 用全局值**。M20 靠 flat/rough 两个任务避免这个问题；红狗用一个 rough 任务，需要这一层覆盖。
+- 因为 rough 里混入了 flat，基础 `gait_level` 必须按 env 的地形类别覆盖：**flat 子地形恒为 0，stairs/rough 用全局值**。纯转向和纯横移在 flat 上使用 0.5 起步的抬腿奖励，再随课程升至 1.0。M20 靠 flat/rough 两个任务避免这个问题；红狗用一个 rough 任务，需要这一层覆盖。
 - 台阶尺寸参考 HIMLoco + 旧 K204 的 10 cm；本阶段训练 0.05–0.10，评估 0.10；15 cm 暂不作为目标。
 - 训练用金字塔台阶；评估另做直楼梯（10 级、0.10/0.30）。
 - 地形课程 `curriculum=True`；从头训练 `max_init_terrain_level=0–2`；从旧模型续训 3–5（M20/HIMLoco 默认 5 是 warm start，不算课程本身）。
@@ -234,12 +234,12 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 
 - 指令重采样 10 s。yaw-rate 只在保持时间内有效；超时后目标锁存，`wz` 由 heading 控制器自然收敛，和 K204 松键一致。
 - **后退**：直行和组合桶各有一半采样负 vx；前进上限 2.0 m/s，后退按 K204 S 键的 **1.0 m/s** 上限（stairs/rough 再受地形 cap）。后退也会和 yaw-rate、组合 vy 同时出现；精度/高速桶只保留前进。
-- **heading 控制**：`play.py` 的 Q/E yaw-rate 输入经 **0.5 Hz** 低通并积分到 heading target；训练原地转桶使用 `±0.1–0.8 rad/s`、保持 1–2.5 s，runner 根据 heading error 生成 yaw command。
+- **heading 控制**：`play.py` 的 Q/E yaw-rate 输入经 **0.5 Hz** 低通并积分到连续 heading target；训练原地转桶使用 `±0.1–0.8 rad/s`、保持 1–2.5 s，runner 根据 heading error 生成不超过 `0.8 rad/s` 的 yaw command。
 - vy 上限按地形取 **flat 0.4 / stairs 0.2 / rough 0.3 m/s**；纯横移和组合桶都按这个上限采样。
 - 停车桶 `is_standing_env=True`，每步把 `vx/vy/wz` 全部清零。原地转桶虽然 `vx=vy=0`，但 `is_standing_env=False`，仍保留 heading controller 的 `wz`；两者不能只靠线速度是否为 0 区分。
 - **vx 与 vy 同时存在**：组合桶同时采样 vx、vy、yaw rate；纯横移桶只有 vy。参考项目里 M20 的 normal bucket（剩余 56%）先同时采样 vx/vy/yaw，只有 2% 纯 y、2% 纯 x；HIMLoco 每个 env 都同时采样 vx/vy，并在 `|vx| ≥ 1.0` 时把 vy 置 0。红狗采用同样的“高速不叠横移”规则。
 - 桶的比例来自 **M20 的固定比例采样**（零速/纯偏航/纯 x/y）；M20 的 `rel_only_ang_z_envs` 在 heading 模式下是固定目标，红狗按 K204 改成 **yaw-rate 桶**；**纯横移桶、精度桶和高速桶是红狗新增**。
-- 原地转不再用固定 ±π 目标，而是 **±0.1–0.8 rad/s 持续 1–2.5 s**：目标持续前进，策略会看到饱和 `wz=±1` 的连续转向；松键后目标锁存，避免阶跃。
+- 原地转不再用固定 ±π 目标，而是 **±0.1–0.8 rad/s 持续 1–2.5 s**：目标持续前进，策略会看到上限为 `±0.8 rad/s` 的连续转向；松键后目标锁存，避免阶跃。
 - 转弯的 `track_ang` std 从 0.075 放宽到 0.30，但零指令仍用 0.10：0.075 对 0.1–0.3 rad/s 的指令几乎只奖励“完全转对”，策略在 0.2 rad/s 下转到约 0.5 rad 后停住；放宽后有部分转动的梯度，同时停车/直行仍严格压 yaw 漂移。
 - 纯横移时 yaw 也放宽到 0.30：横移对轮式底盘只能靠侧滑/小幅摆姿态完成，0.10 的零 yaw 核会把任何尝试都压掉；停车和直行仍用 0.10。
 - 高速桶 1/3 给 **±0.1–0.3 rad/s 的持续转向**，专门覆盖 **2 m/s + 0.2 rad/s**；此前高速桶只有一个瞬时 Δψ，策略没有持续高速转向样本。
@@ -334,7 +334,7 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 | 课程 | 参考 | 机制 |
 | --- | --- | --- |
 | 地形等级 | **M20** `terrain_levels_vel` | 走出 `size/2` 升级；走不到 `abs(cmd)×T×0.5` 降级 |
-| 步态等级 | **M20** `gait_level` | 全局 `exp(mean-3)`；**按 env 地形类别覆盖：flat=0，stairs/rough=全局值**；缩放 air-time/rotation/feet_slide |
+| 步态等级 | **M20** `gait_level` | 全局 `exp(mean-3)`；**按 env 地形类别覆盖：flat=0，stairs/rough=全局值**；纯转向/横移在 flat 使用 0.5→1.0 的抬腿奖励；缩放 air-time/rotation/feet_slide |
 | 指令桶 | **M20 固定比例** + **K204 yaw-rate 语义** | 固定比例；原地转 20%、yaw rate 0.1–0.8 保持 1–2.5 s；纯横移 10%；直行/组合各半后退（后退 ≤1.0）；组合桶同时给 vx+vy（\|vx\|≥1.0 时 vy=0）；精度桶 0.1–0.3；高速桶 1.5–2.0，1/3 直行、1/3 0.05–0.1、1/3 0.1–0.3；0.5 Hz 低通 + heading target 积分 |
 | 地形限速 | **新增**（M20/HIMLoco 都没有） | vx：flat 2.0 / stairs 0.5 / rough 1.0；vy：0.4 / 0.2 / 0.3 |
 | 2 m/s warmup | 新增（可选） | 前 300–500 iter vx 上限 1.0 |
@@ -417,7 +417,7 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 7. 6 帧、newest 在 head；q16 的 4 个轮位置为 0。
 8. 相位 0.5 s，每 episode 重置。
 9. 动作顺序：每腿 hipx/hipy/knee/wheel；前 3 位置、第 4 轮速。
-10. 控制 0.02 s；直接 yaw-rate 模式，Q/E 最大 ±0.2 rad/s，0.5 Hz 低通。
+10. 控制 0.02 s；heading 模式，Q/E 最大 ±0.8 rad/s，0.5 Hz 低通并积分到连续 heading target。
 
 ### 7.2 导出
 

@@ -3,10 +3,10 @@
 
 """K204-style heading command with fixed-proportion buckets and terrain speed caps.
 
-Implements ``docs/design.md`` section 4.3.  The heading controller itself is the K204 one:
-``wz = clip(stiffness * wrap(heading_target - heading), -1, 1)`` with ``stiffness = 1.0``.
-Yaw-rate inputs are low-pass filtered and integrated into ``heading_target``, matching the
-K204 keyboard/joystick behavior instead of a fixed heading-offset step.
+Implements ``docs/design.md`` section 4.3. The heading controller tracks a continuous heading
+error and has a bounded output of ``+/-0.8 rad/s``. Yaw-rate inputs are low-pass filtered and
+integrated into a continuous ``heading_target``, matching the K204 keyboard/joystick behavior
+instead of a fixed heading-offset step.
 """
 
 from __future__ import annotations
@@ -37,6 +37,10 @@ class RedDogVelocityCommand(CommandTerm):
 
         self.vel_command_b = torch.zeros(self.num_envs, 3, device=self.device)
         self.heading_target = torch.zeros(self.num_envs, device=self.device)
+        # ``heading_w`` is wrapped by Isaac Lab. Keep an unwrapped copy so a sustained
+        # command can continue through +/-pi without changing turn direction.
+        self.heading_wrapped = self.robot.data.heading_w.clone()
+        self.heading_unwrapped = self.heading_wrapped.clone()
         # K204 keyboard semantics: a filtered yaw-rate input is integrated into the heading
         # target while it is held.  The policy still sees only the resulting wz command.
         self.yaw_rate_cmd = torch.zeros(self.num_envs, device=self.device)
@@ -100,17 +104,27 @@ class RedDogVelocityCommand(CommandTerm):
     def reset(self, env_ids=None):
         # K204 computes the heading yaw before the first inference of an episode, so the first
         # 59-D frame must already contain the heading command rather than a stale zero.
+        if env_ids is None:
+            ids = slice(None)
+        else:
+            ids = env_ids
+        self.heading_wrapped[ids] = self.robot.data.heading_w[ids]
+        self.heading_unwrapped[ids] = self.robot.data.heading_w[ids]
         extras = super().reset(env_ids)
         self._update_command()
         return extras
 
     def compute(self, dt: float):
-        """CommandTerm.compute with a smoothed direct yaw-rate command.
+        """CommandTerm.compute with a smoothed yaw-rate input and heading target.
 
         Reimplemented because the base class calls ``_update_command`` directly; the yaw
         target must advance exactly once per environment step, including in manual play.
         """
         self._update_metrics()
+        current_heading = self.robot.data.heading_w
+        heading_delta = wrap_to_pi(current_heading - self.heading_wrapped)
+        self.heading_unwrapped += heading_delta
+        self.heading_wrapped.copy_(current_heading)
         self.time_left -= dt
         resample_ids = (self.time_left <= 0.0).nonzero().flatten()
         if len(resample_ids) > 0:
@@ -119,18 +133,21 @@ class RedDogVelocityCommand(CommandTerm):
         self._update_command()
 
     def _advance_yaw_rate(self, dt: float):
-        """Low-pass the yaw-rate input at the policy control rate.
-
-        K204 keyboard smoothing uses a 0.5 Hz first-order filter. The filtered value is
-        exposed directly to the policy, so releasing the key decays the requested yaw rate
-        instead of leaving a stored heading target to overshoot.
-        """
+        """Low-pass the yaw-rate input and advance the continuous heading target."""
         active = torch.where(
             self.yaw_rate_timer > 0.0, self.yaw_rate_cmd, torch.zeros_like(self.yaw_rate_cmd)
         )
+        active = torch.clamp(
+            active, min=-self.cfg.max_heading_yaw_rate, max=self.cfg.max_heading_yaw_rate
+        )
         alpha = 1.0 - math.exp(-2.0 * math.pi * self.cfg.yaw_rate_cutoff_hz * dt)
         self.filtered_yaw_rate += alpha * (active - self.filtered_yaw_rate)
-        self.heading_target[:] = wrap_to_pi(self.heading_target + self.filtered_yaw_rate * dt)
+        self.filtered_yaw_rate.clamp_(
+            min=-self.cfg.max_heading_yaw_rate, max=self.cfg.max_heading_yaw_rate
+        )
+        # Keep the internal target continuous. Wrapping the target itself creates a
+        # discontinuity when a sustained turn crosses +/-pi.
+        self.heading_target += self.filtered_yaw_rate * dt
         self.yaw_rate_timer[:] = torch.clamp(self.yaw_rate_timer - dt, min=0.0)
 
     def _resample_command(self, env_ids: Sequence[int] | slice):
@@ -244,16 +261,18 @@ class RedDogVelocityCommand(CommandTerm):
         self.vel_command_b[ids, 0] = vx
         self.vel_command_b[ids, 1] = vy
 
-        self.heading_target[ids] = self.robot.data.heading_w[ids]
+        self.heading_target[ids] = self.heading_unwrapped[ids]
         self.yaw_rate_cmd[ids] = yaw_rate
         self.yaw_rate_timer[ids] = duration
         self.filtered_yaw_rate[ids] = 0.0
 
     def _update_command(self):
         if self.cfg.heading_command:
-            heading_error = wrap_to_pi(self.heading_target - self.robot.data.heading_w)
+            heading_error = self.heading_target - self.heading_unwrapped
             self.vel_command_b[:, 2] = torch.clamp(
-                self.cfg.heading_control_stiffness * heading_error, min=-1.0, max=1.0
+                self.cfg.heading_control_stiffness * heading_error,
+                min=-self.cfg.max_heading_yaw_rate,
+                max=self.cfg.max_heading_yaw_rate,
             )
         # A standing robot must not fight heading drift: that wz looks like a turn command to
         # the policy and activates the rotation-gait rewards.  Turn-in-place is not standing.
@@ -278,6 +297,9 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     asset_name: str = "robot"
     heading_command: bool = True
     heading_control_stiffness: float = 1.0
+    # Keep the deployment-facing heading command within the yaw-rate range seen during
+    # training. This also prevents a lagging body from receiving a clipped 1.0 rad/s demand.
+    max_heading_yaw_rate: float = 0.8
 
     rel_stop: float = 0.10
     rel_straight: float = 0.15
@@ -288,8 +310,8 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     rel_combined: float = 0.15
 
     straight_vx: tuple[float, float] = (0.5, 2.0)
-    # Direct yaw-rate command after 0.5 Hz smoothing. Training uses a wider range so
-    # the policy sees a clear turning signal, while play can use the safer +/-0.2 subset.
+    # Yaw-rate input after 0.5 Hz smoothing. It is integrated into the continuous heading
+    # target and then exposed through the bounded heading controller above.
     turn_yaw_rate: tuple[float, float] = (0.1, 0.8)
     precision_yaw_rate: tuple[float, float] = (0.1, 0.3)
     precision_vx: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0)

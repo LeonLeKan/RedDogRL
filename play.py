@@ -358,7 +358,7 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
     import gymnasium as gym
     import torch
 
-    from isaaclab.utils.math import euler_xyz_from_quat, wrap_to_pi
+    from isaaclab.utils.math import euler_xyz_from_quat
 
     from him import HimActor
 
@@ -451,14 +451,14 @@ def main(task_name: str, env_cfg, train_cfg, checkpoint: str) -> None:
         command_term.yaw_rate_cmd[:] = yaw_rate
         command_term.yaw_rate_timer[:] = 1.0e9 if abs(yaw_rate) > 1e-6 else 0.0
         if keyboard is not None and keyboard.request_heading_hold and abs(yaw_rate) < 1e-6:
-            command_term.heading_target[:] = robot.data.heading_w
+            command_term.heading_target[:] = command_term.heading_unwrapped
             keyboard.request_heading_hold = False
         parked = (
             abs(values[0]) < 1e-6
             and abs(values[1]) < 1e-6
             and abs(yaw_rate) < 1e-6
         )
-        heading_error = wrap_to_pi(command_term.heading_target - robot.data.heading_w)
+        heading_error = command_term.heading_target - command_term.heading_unwrapped
         command_term.is_standing_env[:] = (torch.abs(heading_error) < 0.05) if parked else False
         command_term._update_command()
 

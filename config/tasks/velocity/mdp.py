@@ -324,8 +324,8 @@ def command_gait_level(
     """Enable the existing lift gait only for commands that need it.
 
     Flat walking keeps the M20 gait curriculum disabled. Pure turning and lateral
-    commands are the explicit exception, while stairs and rough terrain retain the
-    terrain curriculum value.
+    commands keep a half-strength lift gait on flat terrain and increase with the
+    terrain curriculum, while stairs and rough terrain retain the curriculum value.
     """
     level = gait_level_tensor(env)
     command = env.command_manager.get_command(command_name)
@@ -335,7 +335,11 @@ def command_gait_level(
     side = (torch.abs(command[:, 1]) > side_threshold) & (
         torch.linalg.norm(torch.stack((command[:, 0], command[:, 2]), dim=1), dim=1) < lin_threshold
     )
-    return torch.maximum(level, (turn | side).float())
+    # Keep turning/lateral lift available on flat terrain, but let the terrain curriculum
+    # strengthen it instead of switching the full gait reward on at the first turn sample.
+    turn_side = turn | side
+    turn_side_level = 0.5 + 0.5 * level
+    return torch.where(turn_side, torch.maximum(level, turn_side_level), level)
 
 
 def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
@@ -589,13 +593,14 @@ class RotationGaitSymmetry(ManagerTermBase):
         self.all_ids = list(cfg.params["sensor_cfg"].body_ids)
         self.buffer_size = int(5.0 / env.step_dt)
         self.contact_buffer = torch.zeros(env.num_envs, len(self.all_ids), self.buffer_size, device=env.device)
+        self.buffer_count = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self.buffer_idx = 0
-        self.buffer_filled = False
 
     def reset(self, env_ids: torch.Tensor | slice | None = None):
         if env_ids is None:
             env_ids = slice(None)
         self.contact_buffer[env_ids] = 0.0
+        self.buffer_count[env_ids] = 0
 
     def __call__(
         self,
@@ -611,9 +616,11 @@ class RotationGaitSymmetry(ManagerTermBase):
             self.contact_sensor.data.current_contact_time.torch[:, self.all_ids] > 0.0
         ).float()
         self.contact_buffer[:, :, self.buffer_idx] = in_contact
+        # A reset clears only selected environments. Track their valid history separately so
+        # a newly reset environment does not inherit a full-window symmetry reward.
+        self.buffer_count += 1
+        self.buffer_count.clamp_(max=self.buffer_size)
         self.buffer_idx = (self.buffer_idx + 1) % self.buffer_size
-        if not self.buffer_filled and self.buffer_idx == 0:
-            self.buffer_filled = True
 
         command = env.command_manager.get_command(command_name)
         gate = (torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold) & (
@@ -624,8 +631,8 @@ class RotationGaitSymmetry(ManagerTermBase):
         reward = torch.exp(-torch.square(duty_a - target_duty) / std**2) * torch.exp(
             -torch.square(duty_b - target_duty) / std**2
         )
-        if not self.buffer_filled:
-            reward = reward * (self.buffer_idx / self.buffer_size)
+        warmup = self.buffer_count.float() / self.buffer_size
+        reward = reward * warmup
         return reward * gate.float() * command_gait_level(env, command_name)
 
 

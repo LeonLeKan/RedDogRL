@@ -68,8 +68,8 @@
 
 ## 6. 指令
 
-- `heading_command = true`；Q/E yaw-rate 经 0.5 Hz 低通并积分到 heading target；训练原地转桶 ±0.1–0.8 rad/s，保持 1–2.5 s。
-- 观测缩放 **(2, 2, 1.0)**；yaw command 直接使用平滑后的角速度。
+- `heading_command = true`；Q/E yaw-rate 经 0.5 Hz 低通并积分到连续 heading target；heading controller 输出上限 ±0.8 rad/s；训练原地转桶 ±0.1–0.8 rad/s，保持 1–2.5 s。
+- 观测缩放 **(2, 2, 1.0)**；yaw command 使用有上限的 heading-controller 输出，活动平滑角速度只用于跟踪奖励。
 - `rel_heading_envs = 1.0`；所有 env 走 heading。
 - 停车桶 `is_standing_env=True`：每步 `(vx, vy, wz)=0`，不再用 heading 控制器保航向。
 - 原地转桶 `vx=vy=0` 但 `is_standing_env=False`，仍保留 `wz`；两者不能按线速度是否为 0 区分。
@@ -82,7 +82,7 @@
 - 高速直行姿态：`high_speed_joint_mirror` weight -0.5，`vx>1.0 && |wz|<0.1`；同侧前后腿 `q_front + q_rear`（默认反号）。
 - 非平地低速四轮接地：`low_speed_wheel_contact` weight 0.5，`norm(cmd_xy)<0.2 && |wz|<0.1`。
 - 台阶 `hipy/knee` 的 0.1 缩放只在行走/转向时生效；停车/低速恢复 1.0。
-- `gait_level` 按 env 地形类别：flat 子地形 = 0，stairs/rough = 全局 `exp(mean-3)` 值；rough 里的 flat 不吃 rotation/air-time 奖励。
+- 基础 `gait_level` 按 env 地形类别：flat 子地形 = 0，stairs/rough = 全局 `exp(mean-3)` 值；纯转向/横移在 flat 使用 0.5→1.0 的抬腿奖励；rough 里的 flat 不吃直行 rotation/air-time 奖励。
 
 ## 7. 部署
 
