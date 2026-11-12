@@ -80,11 +80,13 @@
 - `track_ang_vel_z_exp` 权重 3.0，active yaw-rate std 0.15；**零指令 `|wz|<0.05` 且 `|vy|≤0.1` 时 std 0.1**（停车/直行抗漂移）。
 - 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
 - 高速直行姿态：`high_speed_joint_mirror` weight -0.5，`vx>1.0 && |wz|<0.1`；同侧前后腿 `q_front + q_rear`（默认反号）。
-- rough 前后运动：沿用 `feet_air_time_ang_z_M20` 的抬腿奖励和 `feet_clearance`，生成地形上 `|vx|>0.1` 时生效；台阶前进关闭 `wheel_contact`。
+- 楼梯落脚：`supported_stair_progress=0.5`（每个轮子首次落到更高台阶，四轮平均后再乘权重）、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`（只楼梯，带一步接触滞回）。台阶前进**不使用** `feet_air_time`/`feet_clearance`。
+- 平地转向/横移：`feet_air_time_ang_z_M20` 保留 +10（threshold 0.2），只对 `flat` 的 yaw/vy 指令生效；`rotation_gait_*` 同样只对 flat 生效；`wheel_contact=0.3` 只平地处生效。
+- 楼梯课程：`required_stair_steps=(3,4,6,7,8,9,9,9,9,9)`，按 `best >= required` 升级；非楼梯仍按距离；`terrain_levels` 上限 row 9，`max_init_terrain_level=1`。
 - rough 摔倒惩罚：`bad_orientation_penalty=-250`，与姿态和机身接触终止配合。
-- `wheel_contact` weight 0.3，只在平地和不需要抬腿的命令下生效。
+- `wheel_contact` weight 0.3，只平地生效；楼梯用 `wheel_contact_loss`，不奖励四轮持续接触。
 - 台阶 `hipy/knee` 的 0.1 缩放只在行走/转向时生效；停车/低速恢复 1.0。
-- 基础 `gait_level` 按 env 地形类别：flat 子地形 = 0，stairs/rough = 全局 `exp(mean-3)` 值；纯转向/横移在 flat 使用 0.5→1.0 的抬腿奖励；rough 里的 flat 不吃直行 rotation/air-time 奖励。
+- 基础 `gait_level` 仍按 env 地形类别：flat 子地形 = 0，stairs/rough = 全局 `exp(mean-3)`；但它只缩放 flat 转向/横移的 air-time/rotation。楼梯前进由落脚进度驱动，不再依赖 `gait_level`。
 
 ## 7. 部署
 

@@ -40,6 +40,7 @@ import red_dog_utils as utils
 TERRAIN_NAMES = ("flat", "stairs_up", "stairs_down", "boxes", "rough", "slopes")
 TERRAIN_KEYS = {str(index + 1): name for index, name in enumerate(TERRAIN_NAMES)}
 TERRAIN_CATEGORY = {"flat": 0, "stairs_up": 1, "stairs_down": 1, "boxes": 2, "rough": 2, "slopes": 2}
+TERRAIN_DIRECTION = {"flat": 0.0, "stairs_up": 1.0, "stairs_down": -1.0, "boxes": 0.0, "rough": 0.0, "slopes": 0.0}
 
 parser = argparse.ArgumentParser(description="Play the redDog HIM-59 policy.")
 utils.add_args(parser)
@@ -235,7 +236,11 @@ def set_terrain(env, name: str, level: int, env_id: int = 0) -> int:
     terrain.env_origins[env_id] = terrain.terrain_origins[level, column]
     category = TERRAIN_CATEGORY[name]
     env.reddog_terrain_category[env_id] = category
-    env.command_manager.get_term("base_velocity").terrain_category[env_id] = category
+    direction = TERRAIN_DIRECTION[name]
+    env.reddog_terrain_direction[env_id] = direction
+    command_term = env.command_manager.get_term("base_velocity")
+    command_term.terrain_category[env_id] = category
+    command_term.terrain_direction[env_id] = direction
     return level
 
 

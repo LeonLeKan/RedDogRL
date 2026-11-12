@@ -32,9 +32,9 @@ from config.red_dog_cfg import (
     OBS_HISTORY,
     OMEGA_SCALE,
     PHASE_CYCLE_TIME,
-    STAND_HEIGHT,
-    WHEEL_RADIUS,
 )
+
+from .stair_course import get_stair_course
 
 # ------------------------------------------------------------------------------------------------
 # Gait curriculum scalar (design.md section 4.7)
@@ -344,9 +344,43 @@ def command_gait_level(
     return torch.where(lift_command, torch.maximum(level, lift_level), level)
 
 
-def _terrain_lift_command(env, command: torch.Tensor, threshold: float = 0.1) -> torch.Tensor:
-    """Identify forward/backward motion that needs wheel clearance on generated terrain."""
-    return (_terrain_category(env) != FLAT) & (torch.abs(command[:, 0]) > threshold)
+class SupportedStairProgress(ManagerTermBase):
+    """Reward a wheel only after it lands on a higher stair tread."""
+
+    def __init__(self, cfg: RewTerm, env):
+        super().__init__(cfg, env)
+        self.course = get_stair_course(env, cfg.params["sensor_cfg"], cfg.params["asset_cfg"])
+
+    def reset(self, env_ids=None):
+        self.course.reset(env_ids)
+
+    def __call__(self, env, command_name, sensor_cfg, asset_cfg):
+        self.course.update()
+        return self.course.progress_reward
+
+
+class StairStall(ManagerTermBase):
+    """Penalize holding a stair without making progress along the command."""
+
+    def __init__(self, cfg: RewTerm, env):
+        super().__init__(cfg, env)
+        self.course = get_stair_course(env, cfg.params["sensor_cfg"], cfg.params["asset_cfg"])
+
+    def __call__(self, env, command_name, sensor_cfg, asset_cfg):
+        self.course.update()
+        return self.course.stall_penalty()
+
+
+class WheelContactLoss(ManagerTermBase):
+    """Penalize unnecessary airborne wheels while a stair command is active."""
+
+    def __init__(self, cfg: RewTerm, env):
+        super().__init__(cfg, env)
+        self.course = get_stair_course(env, cfg.params["sensor_cfg"], cfg.params["asset_cfg"])
+
+    def __call__(self, env, command_name, sensor_cfg, asset_cfg):
+        self.course.update()
+        return self.course.contact_loss
 
 
 def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
@@ -555,11 +589,12 @@ def feet_air_time_ang_z_cmd_M20(
     state["max_air_height"] = torch.where(in_contact, foot_height, max_air_height)
 
     command = env.command_manager.get_command(command_name)
+    # Flat turning/lateral still uses the original lift gait.  Stairs use the landed
+    # stair-progress reward instead, so air-time must not compete with it.
     lift_cmd = (
         (torch.abs(command[:, 2]) > cmd_threshold)
         | (torch.abs(command[:, 1]) > cmd_threshold)
-        | _terrain_lift_command(env, command, cmd_threshold)
-    )
+    ) & (_terrain_category(env) == FLAT)
     reward *= lift_cmd
     return reward * command_gait_level(env, command_name)
 
@@ -579,7 +614,7 @@ def rotation_gait_status(
     command = env.command_manager.get_command(command_name)
     gate = (torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold) & (
         torch.abs(command[:, 2]) > ang_vel_threshold
-    )
+    ) & (_terrain_category(env) == FLAT)
 
     contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
     height = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, 2]
@@ -636,7 +671,7 @@ class RotationGaitSymmetry(ManagerTermBase):
         command = env.command_manager.get_command(command_name)
         gate = (torch.linalg.norm(command[:, :2], dim=1) < lin_vel_threshold) & (
             torch.abs(command[:, 2]) > ang_vel_threshold
-        )
+        ) & (_terrain_category(env) == FLAT)
         duty_a = self.contact_buffer[:, [0, 3], :].mean(dim=(1, 2))
         duty_b = self.contact_buffer[:, [1, 2], :].mean(dim=(1, 2))
         reward = torch.exp(-torch.square(duty_a - target_duty) / std**2) * torch.exp(
@@ -713,47 +748,9 @@ def wheel_contact(
     lift_command = (
         (torch.abs(command[:, 2]) > yaw_threshold)
         | (torch.abs(command[:, 1]) > side_threshold)
-        | _terrain_lift_command(env, command, side_threshold)
     )
-    return in_contact.float().mean(dim=1) * (~lift_command).float()
-
-
-def feet_clearance(
-    env,
-    command_name: str,
-    sensor_cfg: SceneEntityCfg,
-    asset_cfg: SceneEntityCfg,
-    target_height: float = 0.075,
-    forward_threshold: float = 0.1,
-):
-    """HIMLoco-style swing clearance, gated by the wheel's horizontal speed.
-
-    ``lift`` is the wheel centre height above its nominal body-frame height (0.3805 m below the
-    base).  Only airborne wheels that are moving are penalized for not reaching ``target_height``.
-    """
-    asset: Articulation = env.scene[asset_cfg.name]
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    in_air = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] <= 0.0
-
-    offset = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, :] - asset.data.root_pos_w.torch[:, None, :]
-    offset_b = quat_apply_inverse(
-        asset.data.root_quat_w.torch[:, None, :].expand(-1, len(asset_cfg.body_ids), -1),
-        offset,
-    )
-    lift = -offset_b[:, :, 2] - (STAND_HEIGHT - WHEEL_RADIUS)
-    wheel_vel_w = asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids, :] - asset.data.root_lin_vel_w.torch[:, None, :]
-    wheel_vel_b = quat_apply_inverse(
-        asset.data.root_quat_w.torch[:, None, :].expand(-1, len(asset_cfg.body_ids), -1),
-        wheel_vel_w,
-    )
-    lateral_speed = torch.linalg.norm(wheel_vel_b[:, :, :2], dim=2)
-
-    missing = torch.clamp(target_height - lift, min=0.0)
-    command = env.command_manager.get_command(command_name)
-    gate = (torch.abs(command[:, 0]) > forward_threshold) & (
-        command_gait_level(env, command_name) > 0.1
-    )
-    return torch.sum(missing * lateral_speed * in_air.float(), dim=1) * gate.float()
+    flat = _terrain_category(env) == FLAT
+    return in_contact.float().mean(dim=1) * (~lift_command).float() * flat.float()
 
 
 def feet_stumble(env, sensor_cfg: SceneEntityCfg):
@@ -835,10 +832,10 @@ def terrain_out_of_bounds(
 def terrain_levels_vel(
     env,
     env_ids,
-    max_level: int = 3,
+    max_level: int = 9,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    """M20 terrain curriculum with a transfer-stage difficulty ceiling."""
+    """Distance curriculum for flat/rough, stair-course promotion for stairs."""
     asset: Articulation = env.scene[asset_cfg.name]
     terrain = env.scene.terrain
     # At env construction the curriculum runs before the first reset places the robot on its
@@ -849,13 +846,22 @@ def terrain_levels_vel(
         return mean_level
     command = env.command_manager.get_command("base_velocity")
     distance = torch.linalg.norm(asset.data.root_pos_w.torch[env_ids, :2] - env.scene.env_origins[env_ids, :2], dim=1)
+    max_level = min(max_level, terrain.terrain_origins.shape[0] - 1)
     move_up = distance > terrain.cfg.terrain_generator.size[0] / 2
     move_up &= terrain.terrain_levels[env_ids] < max_level
     expected = torch.linalg.norm(command[env_ids, :2], dim=1) * env.max_episode_length_s * 0.5
-    expected = torch.minimum(expected, torch.full_like(expected, terrain.cfg.terrain_generator.size[0] * 0.5))
     move_down = distance < expected
     move_down *= ~move_up
-    terrain.update_env_origins(env_ids, move_up, move_down)
+
+    levels = terrain.terrain_levels[env_ids] + move_up.long() - move_down.long()
+    course = getattr(env, "_reddog_stair_course", None)
+    if course is not None:
+        failed = env.reset_terminated[env_ids] & ~env.reset_time_outs[env_ids]
+        stair_levels = course.stair_levels(env_ids, failed)
+        levels = torch.where(course.is_stair[env_ids], stair_levels, levels)
+    levels = levels.clamp(0, max_level)
+    terrain.terrain_levels[env_ids] = levels
+    terrain.env_origins[env_ids] = terrain.terrain_origins[levels, terrain.terrain_types[env_ids]]
     mean_level = terrain.terrain_levels.float().mean()
     update_gait_level_from_terrain_mean(mean_level)
     return mean_level

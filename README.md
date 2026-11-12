@@ -18,6 +18,7 @@ config/
   tasks/velocity/
     env_cfg.py           场景、地形、观测、奖励、终止、事件、课程
     mdp.py               动作项、K204 59 帧观测、奖励/终止/课程函数
+    stair_course.py      按轮子累计的楼梯落脚进度/停滞/relief
     commands.py          heading 指令 + 七类指令桶 + 地形限速
     ppo_cfg.py           24-step PPO / HIM-59 训练参数
 ```
@@ -38,16 +39,16 @@ config/
 # P1：平地，2 m/s + 0.2 rad/s
 python train.py --task RedDog-Velocity-Flat-v0
 
-# P2：平地 + 台阶 0.05-0.10 m
-python train.py --task RedDog-Velocity-Rough-v0
+# P2：rough + 台阶 0.05-0.10 m，楼梯用 per-wheel 落脚进度
+# 推荐从零训练；W1W_2 的经验是 plane-only 会收敛到四轮贴地局部最优
+python train.py --task RedDog-Velocity-Rough-v0 \
+    --run_name stair_course_from_scratch --max_iterations 10000
 
-# 从当前平地策略迁移到 rough，单独建立 rough 训练目录
+# 如果一定要从平地迁移，保留 flat 数据/奖励并注意它可能停在滚动局部最优
 python train.py --task RedDog-Velocity-Rough-v0 \
     --checkpoint logs/him_ppo/red_dog_him_flat/2026-11-09_21-39-11_revert_to_heading_v2/model_1999.pt \
-    --run_name from_flat_heading_v2_stair_lift --max_iterations 12000 \
+    --run_name from_flat_stair_course --max_iterations 12000 \
     --learning_rate 3e-4
-
-# rough 迁移阶段先限制在 terrain row 0-3，确认台阶抬腿稳定后再提高上限
 
 # 小规模冒烟
 python train.py --task RedDog-Velocity-Flat-v0 --num_envs 64 --max_iterations 20

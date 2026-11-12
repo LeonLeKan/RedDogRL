@@ -1,0 +1,244 @@
+# Copyright (c) 2026, redDog RL contributors.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Per-wheel stair landing progress for the redDog pyramid-stair terrain.
+
+The reward follows the W1W_2 stair-course design: a wheel earns progress only after it
+has actually landed on a higher tread.  Lifting a wheel without landing earns nothing.
+The same state also drives stair-specific curriculum promotion and the posture relief.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from config.red_dog_cfg import STAND_HEIGHT, WHEEL_RADIUS
+
+
+class StairCourse:
+    """Stateful stair progress for every environment on a stair tile."""
+
+    def __init__(self, env, sensor_cfg, asset_cfg):
+        self.env = env
+        self.device = env.device
+        self.num_envs = env.num_envs
+        self.sensor_cfg = sensor_cfg
+        self.asset_cfg = asset_cfg
+        self.enabled = False
+        self._last_step = -1
+
+        # State is allocated even for the flat task so reward terms can stay registered.
+        self.best = torch.zeros(self.num_envs, device=self.device)
+        self.wheel_best = torch.zeros(self.num_envs, 4, device=self.device)
+        self.requested_distance = torch.zeros(self.num_envs, device=self.device)
+        self.directed_distance = torch.zeros(self.num_envs, device=self.device)
+        self.moving_time = torch.zeros(self.num_envs, device=self.device)
+        self.relief = torch.zeros(self.num_envs, device=self.device)
+        self.progress_reward = torch.zeros(self.num_envs, device=self.device)
+        self.contact_loss = torch.zeros(self.num_envs, device=self.device)
+        self.last_contacts = torch.zeros(self.num_envs, 4, dtype=torch.bool, device=self.device)
+        self.is_stair = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.direction = torch.ones(self.num_envs, device=self.device)
+        self.step_height = torch.zeros(self.num_envs, device=self.device)
+        self.height_steps = torch.zeros(self.num_envs, 4, device=self.device)
+        self.body_radius = torch.zeros(self.num_envs, device=self.device)
+
+        terrain = env.scene.terrain
+        generator = getattr(terrain.cfg, "terrain_generator", None)
+        if getattr(terrain.cfg, "terrain_type", "") != "generator" or generator is None:
+            return
+        stairs = generator.sub_terrains.get("stairs_up")
+        if stairs is None or not hasattr(env.cfg, "stair_required_steps"):
+            return
+
+        self.enabled = True
+        self.generator = generator
+        self.stairs = stairs
+        self.min_step_height = float(stairs.step_height_range[0])
+        self.max_step_height = float(stairs.step_height_range[1])
+        self.num_rows = int(generator.num_rows)
+        self.horizontal_scale = float(generator.horizontal_scale)
+        self.vertical_scale = float(generator.vertical_scale)
+        self.map_half = float(generator.size[0]) / 2.0
+
+        # Match the integer-grid pyramid used by IsaacLab's stair terrain.
+        pixels = int(float(generator.size[0]) / self.horizontal_scale)
+        width = int(round(float(stairs.step_width) / self.horizontal_scale))
+        platform = int(round(float(stairs.platform_width) / self.horizontal_scale))
+        self.step_width = width * self.horizontal_scale
+        self.risers = math.ceil((pixels - platform) / (2 * width))
+        self.platform_half = (pixels / 2.0 - self.risers * width) * self.horizontal_scale
+        self.required_steps = torch.tensor(
+            env.cfg.stair_required_steps, dtype=torch.float, device=self.device
+        )
+
+        category = getattr(env, "reddog_terrain_category", None)
+        if category is not None:
+            self.is_stair = category == 1  # FLAT=0, STAIRS=1
+        direction = getattr(env, "reddog_terrain_direction", None)
+        if direction is not None:
+            self.direction = direction.float()
+        self._refresh_step_height()
+
+    def _refresh_step_height(self) -> None:
+        levels = self.env.scene.terrain.terrain_levels.float()
+        height = self.min_step_height + levels / max(self.num_rows - 1, 1) * (
+            self.max_step_height - self.min_step_height
+        )
+        self.step_height = torch.round(height / self.vertical_scale) * self.vertical_scale
+
+    def reset(self, env_ids=None) -> None:
+        ids = slice(None) if env_ids is None else env_ids
+        for value in (
+            self.best,
+            self.wheel_best,
+            self.requested_distance,
+            self.directed_distance,
+            self.moving_time,
+            self.relief,
+            self.progress_reward,
+            self.contact_loss,
+            self.height_steps,
+            self.body_radius,
+        ):
+            value[ids] = 0.0
+        self.last_contacts[ids] = False
+        self._last_step = -1
+
+    # --------------------------------------------------------------------------------------------
+    # Per-step accounting
+    # --------------------------------------------------------------------------------------------
+
+    def update(self) -> None:
+        if not self.enabled:
+            return
+        step = int(self.env.common_step_counter)
+        if step == self._last_step:
+            return
+        self._last_step = step
+
+        env = self.env
+        self._refresh_step_height()
+        category = getattr(env, "reddog_terrain_category", None)
+        if category is not None:
+            self.is_stair = category == 1
+        direction = getattr(env, "reddog_terrain_direction", None)
+        if direction is not None:
+            self.direction = direction.float()
+        robot = env.scene[self.asset_cfg.name]
+        sensor = env.scene.sensors[self.sensor_cfg.name]
+        command = env.command_manager.get_command("base_velocity")
+        origins = env.scene.env_origins
+
+        speed = torch.linalg.norm(command[:, :2], dim=1)
+        moving = torch.linalg.norm(command[:, :3], dim=1) > 0.1
+        travel = (robot.data.root_lin_vel_b.torch[:, :2] * command[:, :2]).sum(1) / speed.clamp(min=0.1)
+        self.requested_distance += speed * env.step_dt
+        self.directed_distance += travel * env.step_dt
+        self.moving_time += moving.float() * env.step_dt
+
+        wheel_pos = robot.data.body_pos_w.torch[:, self.asset_cfg.body_ids, :]
+        surface = wheel_pos[:, :, 2] - WHEEL_RADIUS
+        self.height_steps = torch.round(
+            (surface - origins[:, 2].unsqueeze(1))
+            * self.direction.unsqueeze(1)
+            / self.step_height.unsqueeze(1)
+        )
+        radial = (wheel_pos[:, :, :2] - origins[:, None, :2]).abs().amax(dim=2)
+        contact = sensor.data.current_contact_time.torch[:, self.sensor_cfg.body_ids] > 0.0
+        gravity = robot.data.projected_gravity_b.torch
+        stable = (-gravity[:, 2] > 0.85) & (
+            torch.linalg.norm(robot.data.root_ang_vel_b.torch, dim=1) < 1.5
+        )
+        active = (speed > 0.1) & stable & self.is_stair
+        boundary = self.platform_half + (self.height_steps - 1.0) * self.step_width
+        on_patch = radial < self.map_half
+        matching = (
+            (self.height_steps >= 1.0)
+            & (self.height_steps <= self.risers)
+            & (radial >= boundary - self.horizontal_scale)
+            & (radial <= boundary + self.step_width + self.horizontal_scale)
+            & on_patch
+        )
+        landed = contact & matching & active[:, None]
+        candidate = torch.where(landed, self.height_steps, self.wheel_best)
+        gain = (candidate - self.wheel_best).clamp(min=0.0)
+        self.wheel_best = torch.maximum(self.wheel_best, candidate)
+        self.progress_reward = gain.mean(1) / env.step_dt
+
+        steps = self.wheel_best.min(1).values
+        body_gain = (robot.data.root_pos_w.torch[:, 2] - origins[:, 2] - STAND_HEIGHT) * self.direction
+        self.body_radius = (robot.data.root_pos_w.torch[:, :2] - origins[:, :2]).abs().amax(dim=1)
+        supported = contact.sum(1) >= 3
+        complete = (
+            active
+            & supported
+            & (self.height_steps.min(1).values >= steps)
+            & (body_gain >= steps * self.step_height - 0.10)
+            & (self.body_radius >= self.platform_half + (steps - 1.0) * self.step_width)
+            & (self.body_radius <= self.map_half + 0.5)
+        )
+        self.best = torch.maximum(self.best, torch.where(complete, steps, torch.zeros_like(steps)))
+
+        # Relief is only granted when the body is stable, moving, and at least three
+        # wheels still support it.  It relaxes posture/contact penalties, not the
+        # landing progress itself.
+        span = (self.height_steps.max(1).values - self.height_steps.min(1).values) * self.step_height
+        self.relief = ((span - 0.03) / 0.17).clamp(0.0, 1.0) * (
+            moving & stable & supported
+        ).float()
+        edges = self.platform_half + torch.arange(self.risers, device=self.device) * self.step_width
+        near_edge = ((radial[:, :, None] - edges).abs().amin(dim=(1, 2)) < 0.14)
+        negotiating = active & near_edge & supported
+        edge_relief = (self.step_height / 0.20).clamp(0.0, 1.0) * negotiating.float()
+        self.relief = torch.maximum(self.relief, edge_relief)
+
+        # Contact loss is only charged on stairs.  Flat turning deliberately lifts a
+        # diagonal pair, so applying it there would fight the flat gait rewards.
+        contact_filt = contact | self.last_contacts
+        self.last_contacts = contact.clone()
+        airborne = (~contact_filt).sum(1).float()
+        upright = (-gravity[:, 2]).clamp(0.0, 0.7) / 0.7
+        factor = torch.where(airborne == 1.0, 1.0 - 0.5 * self.relief, torch.ones_like(airborne))
+        self.contact_loss = airborne * moving.float() * upright * factor * self.is_stair.float()
+
+    def stall_penalty(self) -> torch.Tensor:
+        if not self.enabled:
+            return torch.zeros(self.num_envs, device=self.device)
+        env = self.env
+        command = env.command_manager.get_command("base_velocity")
+        speed = torch.linalg.norm(command[:, :2], dim=1)
+        travel = (
+            env.scene[self.asset_cfg.name].data.root_lin_vel_b.torch[:, :2] * command[:, :2]
+        ).sum(1) / speed.clamp(min=0.1)
+        near_steps = self.body_radius > self.platform_half - 0.5
+        active = self.is_stair & (speed > 0.1) & near_steps & (self.moving_time > 1.0)
+        return ((0.5 * speed - travel) / speed.clamp(min=0.1)).clamp(0.0, 1.0) * active.float()
+
+    def stair_levels(self, env_ids, failed: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return self.env.scene.terrain.terrain_levels[env_ids]
+        terrain = self.env.scene.terrain
+        levels = terrain.terrain_levels[env_ids]
+        required = self.required_steps[levels.long()]
+        practiced = self.requested_distance[env_ids] >= 2.0
+        completed = self.best[env_ids] >= required
+        mature = (
+            self.env.episode_length_buf[env_ids].float() * self.env.step_dt
+            >= 0.8 * self.env.max_episode_length_s
+        )
+        stair = self.is_stair[env_ids]
+        up = stair & practiced & completed & mature & ~failed
+        down = stair & practiced & (failed | ((self.best[env_ids] < 1.0) & ~completed)) & ~up
+        max_level = terrain.terrain_origins.shape[0] - 1
+        return (levels + up.long() - down.long()).clamp(0, max_level)
+
+
+def get_stair_course(env, sensor_cfg, asset_cfg) -> StairCourse:
+    course = getattr(env, "_reddog_stair_course", None)
+    if course is None:
+        course = StairCourse(env, sensor_cfg, asset_cfg)
+        env._reddog_stair_course = course
+    return course

@@ -51,8 +51,10 @@ class RedDogVelocityCommand(CommandTerm):
         self.is_standing_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
         self.terrain_category = self._resolve_terrain_category()
-        # Shared with reward terms (wheel contact, stumble).
+        self.terrain_direction = self._resolve_terrain_direction()
+        # Shared with reward terms (wheel contact, stumble, stair course).
         env.reddog_terrain_category = self.terrain_category
+        env.reddog_terrain_direction = self.terrain_direction
 
     # --------------------------------------------------------------------------------------------
     # Terrain category
@@ -89,6 +91,31 @@ class RedDogVelocityCommand(CommandTerm):
             [category_of_name.get(names[index], ROUGH) for index in columns], dtype=torch.long, device=self.device
         )
         return column_category[terrain.terrain_types]
+
+    def _resolve_terrain_direction(self) -> torch.Tensor:
+        terrain = self._env.scene.terrain
+        generator = terrain.cfg.terrain_generator
+        if terrain.cfg.terrain_type != "generator" or generator is None:
+            return torch.zeros(self.num_envs, device=self.device)
+
+        sub_terrains = generator.sub_terrains
+        names = list(sub_terrains.keys())
+        proportions = torch.tensor(
+            [sub_terrains[name].proportion for name in names], dtype=torch.float, device=self.device
+        )
+        proportions /= proportions.sum()
+        cumulative = proportions.cumsum(0)
+        columns = []
+        for column in range(generator.num_cols):
+            hit = torch.nonzero(column / generator.num_cols + 0.001 < cumulative, as_tuple=False)
+            columns.append(int(hit[0]))
+        direction_of_name = {"stairs_up": 1.0, "stairs_down": -1.0}
+        column_direction = torch.tensor(
+            [direction_of_name.get(names[index], 0.0) for index in columns],
+            dtype=torch.float,
+            device=self.device,
+        )
+        return column_direction[terrain.terrain_types]
 
     # --------------------------------------------------------------------------------------------
     # CommandTerm interface
@@ -251,12 +278,31 @@ class RedDogVelocityCommand(CommandTerm):
             )
             yaw_rate = torch.where(mask_combined, side * mag, yaw_rate)
 
+        # Stair environments get a stair-specific command: no stop bucket, 50% forward,
+        # 25% lateral, 25% turn.  This keeps enough attempts at the risers.
+        stair = category == STAIRS
+        if stair.any():
+            draw = torch.rand(n, device=self.device)
+            stair_speed = torch.empty(n, device=self.device).uniform_(0.30, 0.50)
+            forward = stair & (draw < 0.5)
+            lateral = stair & (draw >= 0.5) & (draw < 0.75)
+            turn = stair & (draw >= 0.75)
+            vx = torch.where(forward, stair_speed, vx)
+            vy = torch.where(forward, torch.zeros_like(vy), vy)
+            yaw_rate = torch.where(forward, torch.zeros_like(yaw_rate), yaw_rate)
+            vx = torch.where(lateral, torch.zeros_like(vx), vx)
+            vy = torch.where(lateral, side * 0.15, vy)
+            yaw_rate = torch.where(lateral, torch.zeros_like(yaw_rate), yaw_rate)
+            vx = torch.where(turn, torch.full_like(vx, 0.30), vx)
+            vy = torch.where(turn, torch.zeros_like(vy), vy)
+            yaw_rate = torch.where(turn, side * 0.30, yaw_rate)
+        self.is_standing_env[ids] = mask_stop & ~stair
+
         # K204 integrates the rate for the hold time, then latches the heading target.
         duration = cfg.yaw_rate_duration[0] + torch.rand_like(vx) * (
             cfg.yaw_rate_duration[1] - cfg.yaw_rate_duration[0]
         )
         duration = torch.where(yaw_rate.abs() > 1.0e-6, duration, torch.zeros_like(duration))
-        self.is_standing_env[ids] = mask_stop
 
         self.vel_command_b[ids, 0] = vx
         self.vel_command_b[ids, 1] = vy

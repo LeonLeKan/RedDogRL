@@ -114,7 +114,7 @@ class SceneCfg(InteractiveSceneCfg):
         prim_path="/World/ground",
         terrain_type="generator",
         terrain_generator=RED_DOG_TERRAINS_CFG,
-        max_init_terrain_level=2,
+        max_init_terrain_level=1,
         collision_group=-1,
         physics_material=sim_utils.RigidBodyMaterialCfg(
             friction_combine_mode="multiply",
@@ -212,6 +212,35 @@ class ObservationsCfg:
 class RewardsCfg:
     # General
     is_terminated = RewTerm(func=mdp.is_terminated, weight=0.0)
+    # Stair-course terms.  The progress term also updates the per-wheel course state for
+    # the stall/contact terms and the stair curriculum.
+    supported_stair_progress = RewTerm(
+        func=mdp.SupportedStairProgress,
+        weight=0.5,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
+    )
+    stair_stall = RewTerm(
+        func=mdp.StairStall,
+        weight=-0.5,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
+    )
+    wheel_contact_loss = RewTerm(
+        func=mdp.WheelContactLoss,
+        weight=-0.2,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
+    )
     track_lin_vel_xy_exp = RewTerm(
         func=mdp.track_lin_vel_xy_exp, weight=5.0, params={"std": 0.5, "command_name": "base_velocity"}
     )
@@ -381,16 +410,6 @@ class RewardsCfg:
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
         },
     )
-    feet_clearance = RewTerm(
-        func=mdp.feet_clearance,
-        weight=-0.01,
-        params={
-            "command_name": "base_velocity",
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
-            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
-            "target_height": 0.075,
-        },
-    )
     feet_stumble = RewTerm(
         func=mdp.feet_stumble,
         weight=-0.5,
@@ -538,9 +557,9 @@ class EventCfg:
 
 @configclass
 class CurriculumCfg:
-    # The flat-to-rough transfer starts with the first four terrain rows. Raise this ceiling
-    # after the policy shows reliable stair clearance instead of letting it jump to row 4+.
-    terrain_levels = CurrTerm(func=mdp.terrain_levels_vel, params={"max_level": 3})
+    # Rough/stairs now use the per-stair course for stair envs; non-stair envs keep
+    # the distance curriculum.  Do not cap the whole task at row 3 again.
+    terrain_levels = CurrTerm(func=mdp.terrain_levels_vel, params={"max_level": 9})
     gait_level = CurrTerm(func=mdp.gait_level_curve)
 
 
@@ -559,6 +578,9 @@ class RedDogVelocityEnvCfg(ManagerBasedRLEnvCfg):
     terminations: TerminationsCfg = TerminationsCfg()
     events: EventCfg = EventCfg()
     curriculum: CurriculumCfg = CurriculumCfg()
+    # Required whole-body stair progress per terrain row.  Row 9 is the 10 cm target;
+    # the first rows are short flights so the stair course can promote early.
+    stair_required_steps: tuple[int, ...] = (3, 4, 6, 7, 8, 9, 9, 9, 9, 9)
 
     sim: SimulationCfg = SimulationCfg(
         dt=0.005,
