@@ -241,6 +241,15 @@ class RewardsCfg:
             "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
         },
     )
+    stair_pitch_posture = RewTerm(
+        func=mdp.StairPitchPosture,
+        weight=0.5,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
+    )
     track_lin_vel_xy_exp = RewTerm(
         func=mdp.track_lin_vel_xy_exp, weight=5.0, params={"std": 0.5, "command_name": "base_velocity"}
     )
@@ -259,7 +268,11 @@ class RewardsCfg:
     # Root penalties
     lin_vel_z_l2 = RewTerm(func=mdp.lin_vel_z_l2, weight=-2.0)
     ang_vel_xy_l2 = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.02)
-    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-30.0)
+    terrain_orientation_l2 = RewTerm(
+        func=mdp.terrain_orientation_l2,
+        weight=-30.0,
+        params={"stair_pitch_deadband": 0.30, "stair_pitch_scale": 0.25},
+    )
     base_height_l2 = RewTerm(
         func=mdp.base_height_l2,
         weight=-0.5,
@@ -315,23 +328,17 @@ class RewardsCfg:
             "low_speed_ang_threshold": 0.1,
         },
     )
-    # M20 uses joint_mirror on diagonal leg pairs; redDog's default is q_front = -q_rear
-    # on each side, so the sign-aware front/rear sum is the wheelbase-preserving form.
-    # Only high-speed straight commands: turning and stairs need asymmetric leg use.
-    high_speed_joint_mirror = RewTerm(
-        func=mdp.high_speed_joint_mirror,
+    # Wheel centers in the body frame: constrain the stance on straight flat running.
+    # This covers both an axle shifting sideways and the wheelbase shrinking at speed.
+    flat_straight_stance = RewTerm(
+        func=mdp.flat_straight_stance,
         weight=-0.5,
         params={
             "command_name": "base_velocity",
-            "asset_cfg": SceneEntityCfg("robot"),
-            "mirror_groups": [
-                (("fl_hipx_joint", "fl_hipy_joint", "fl_knee_joint"),
-                 ("hl_hipx_joint", "hl_hipy_joint", "hl_knee_joint")),
-                (("fr_hipx_joint", "fr_hipy_joint", "fr_knee_joint"),
-                 ("hr_hipx_joint", "hr_hipy_joint", "hr_knee_joint")),
-            ],
-            "speed_threshold": 1.0,
-            "ang_threshold": 0.1,
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "speed_threshold": 0.5,
+            "deadband": 0.03,
+            "scale": 0.05,
         },
     )
 

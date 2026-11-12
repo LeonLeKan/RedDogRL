@@ -23,7 +23,7 @@ from isaaclab.utils.math import wrap_to_pi
 # Terrain categories used by the speed cap and by the wheel-contact / stumble rewards.
 FLAT, STAIRS, ROUGH = 0, 1, 2
 
-TERRAIN_SPEED_CAP = (2.0, 0.5, 1.0)
+TERRAIN_SPEED_CAP = (2.0, 2.0, 1.0)
 
 
 class RedDogVelocityCommand(CommandTerm):
@@ -279,11 +279,12 @@ class RedDogVelocityCommand(CommandTerm):
             yaw_rate = torch.where(mask_combined, side * mag, yaw_rate)
 
         # Stair environments get a stair-specific command: no stop bucket, 50% forward,
-        # 25% lateral, 25% turn.  This keeps enough attempts at the risers.
+        # 25% lateral, 25% turn.  The forward range reaches 2 m/s so the wheels carry
+        # momentum into the riser instead of creeping against it.
         stair = category == STAIRS
         if stair.any():
             draw = torch.rand(n, device=self.device)
-            stair_speed = torch.empty(n, device=self.device).uniform_(0.30, 0.50)
+            stair_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_forward_speed)
             forward = stair & (draw < 0.5)
             lateral = stair & (draw >= 0.5) & (draw < 0.75)
             turn = stair & (draw >= 0.75)
@@ -367,6 +368,8 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     combined_vx: tuple[float, float] = (0.2, 2.0)
     combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
     backward_speed_limit: float = 1.0
+    # Stair forward commands; the 50% forward bucket samples this range.
+    stair_forward_speed: tuple[float, float] = (0.5, 2.0)
     yaw_rate_duration: tuple[float, float] = (1.0, 2.5)
     yaw_rate_cutoff_hz: float = 0.5
 

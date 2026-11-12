@@ -28,7 +28,8 @@
 | rough 内 flat 子地形的 `gait_level` | §4.7 写“平地≈0”，但 M20 rough 没有 flat | 基础 `gait_level_tensor` 按 env 地形类别：flat→0，stairs/rough→全局值；flat 转向/横移额外使用 0.5→1.0 的抬腿奖励；楼梯不使用 air-time/rotation | M20 用 flat/rough 两个任务；红狗 rough 含 18% flat。楼梯改落脚进度后，global gait 只影响 flat 转向/横移，不再卡楼梯学习 |
 | 转弯命令范围 | §4.3 原写固定 Δψ ±0.1–0.5 | 原地转 20%，yaw rate **±0.1–0.8** 保持 1–2.5 s；高速桶 1/3 给 **±0.1–0.3** | K204 的 Q/E 是持续 yaw-rate 输入，不是固定目标；原固定 Δψ 只能训练一次小修正，前进+转向会转一下后停住。现在目标持续积分，策略会看到持续 `wz` |
 | yaw 跟踪 std | §4.4 原建议小指令 0.05–0.1 / 大指令 0.5 | 转向/横移 `std=0.3`；`\|wz\|<0.05 && \|vy\|≤0.1` 时 `zero_std=0.1` | 0.075 让 0.2 rad/s 指令下“完全不转”和“转对”的奖励差接近零；0.3 对部分转动有梯度；纯横移允许小幅 yaw，否则轮式底盘没有侧滑空间；停车/直行仍用 0.1 抗漂移 |
-| 高速姿态 | M20 没有轴距项，只有 `joint_mirror` 对角对 | 新增 `high_speed_joint_mirror`，-0.5；同侧前后腿 `q_front+q_rear`，`vx>1.0 && \|wz\|<0.1` 时生效 | 实测 2 m/s 直行：base z 0.4755→0.439，后腿偏离默认姿态、左右轮心 x 不对称；红狗默认同侧前后腿反号，所以用符号感知的前后和，等价于约束轴距。M20 的 `fl↔hr` 对角差在红狗上不能用（§1.4） |
+| 平地直行站姿 | M20 没有轴距/轮距项，只有 `joint_mirror` 对角对 | 新增 `flat_straight_stance`，-0.5；四轮轮心相对机身的 xy 与 K204 默认位姿比较，3 cm deadband，`\|vx\|>0.5 && \|vy\|<0.1 && \|wz\|<0.1`、只 flat | 5600 轮实测发现前/后侧腿会向另一侧靠拢；关节镜像只能间接约束轴距，轮心位置同时覆盖轴距、轮距和轴向偏移。转弯/台阶仍不限制 |
+| 楼梯机身姿态 | §4.4 只有 `flat_orientation` | `terrain_orientation_l2`：flat 压 pitch/roll；stairs 只压 roll，pitch 在 ±0.30 rad 内不罚、超出 ×0.25；`stair_pitch_posture=+0.5` 跟踪 `atan(step_height/0.5636)` | 5600 轮实测机体在台阶上一直水平、前后轮硬顶台阶；10 cm/0.30 m 坡角 0.32 rad，原 -30 水平项会把自然俯仰压掉。pitch 目标只在沿台阶方向和 relief 激活时生效，横移/转向不强制 |
 | `base_height` 的台阶处理 | §4.4 “台阶上地形相对/关闭” | 始终使用 3×3 小 scanner 的地形相对高度，deadband 0.04 | 地形相对比按任务切换更连续；deadband 保证 3 cm 左右的 PD 静差不受罚 |
 | 终止去抖 | §4.5 “加 0.05–0.1 s 去抖” | bad_orientation 0.05 s，low_height 0.1 s，base_contact 直接用 contact sensor 的 `current_contact_time > 0.15 s` | contact sensor 已经维护连续接触时间，不需要再加一层缓冲 |
 | terminal target | §3.2 “reset 时不能拿新 episode 的帧” | 打开 `compute_final_obs=True`，训练循环在 `(terminated \| time_outs).any()` 时用 `extras["final_obs"]` 作为 `o_{t+1}` | IsaacLab 3.0 的 same-step autoreset 会在返回前 reset；`final_obs` 是 `_reset_idx` 之前的末状态。非终止 env 的 final_obs 与返回 obs 在 target 用到的维度上相同 |
@@ -54,8 +55,8 @@
 | §3.3 | ONNX 只含 encoder+actor | `export_onnx.py` | 一致 |
 | §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
 | §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.10/0.30；max_init 0–1；stair course | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10；`required_stair_steps=(3,4,6,7,8,9,9,9,9,9)` |
-| §4.3 | 七类桶 10/15/20/15/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，\|vx\|≥1.0 时 vy=0；yaw rate 0.1–0.8 保持 1–2.5 s；0.5 Hz 低通 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；目标积分、松键锁存与 K204 对齐；观测仍只有 `wz` |
-| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | `wheel_contact` 只平地；楼梯 `supported_stair_progress=0.5`、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`；`feet_air_time` 只 flat 转向/横移；`feet_clearance` 关闭；`high_speed_joint_mirror`（-0.5，高速直行）；M20 的 fl↔hr 对角 `joint_mirror` 仍未直接用 |
+| §4.3 | 七类桶 10/15/20/15/10/15/15；10 s；vx 限速 2.0/2.0/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，\|vx\|≥1.0 时 vy=0；yaw rate 0.1–0.8 保持 1–2.5 s；0.5 Hz 低通 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；目标积分、松键锁存与 K204 对齐；观测仍只有 `wz`；stairs 直行单独采样 0.5–2.0 |
+| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | `wheel_contact` 只平地；楼梯 `supported_stair_progress=0.5`、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`、`stair_pitch_posture=+0.5`；`feet_air_time` 只 flat 转向/横移；`feet_clearance` 关闭；`flat_straight_stance`（-0.5，平地直行）；`terrain_orientation_l2` 在 stairs 放开 pitch |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
 | §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
 | §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 + 楼梯课程 | `mdp.py`、`commands.py`、`stair_course.py` | 非楼梯按距离；楼梯按 `best >= required_stair_steps`；上限 row 9；楼梯独立指令；gait_level 只缩放 flat 转向/横移 |
@@ -90,8 +91,9 @@
 - P0 命令：直接置 `is_standing_env=True` 后 `_update_command` 输出 `[0,0,0]`；置 False、heading 目标 +0.5 rad 时输出 `[0,0,0.5]`，停车与原地转已分开。
 - P0 训练冒烟：`train.py --num_envs 2 --max_iterations 2` 正常退出；`Reward Manager` 中已注册统一的 `wheel_contact`。
 - per-env gait：`gait_level=1`、地形类别 `[0,1,2,0]` 时 `gait_level_tensor` 输出 `[0,1,1,0]`；训练冒烟正常退出。
-- 转弯/高速姿态改动：桶比例校验通过；K204 yaw-rate 命令、0.5 Hz 低通和 heading target 积分接入；`high_speed_joint_mirror` 注册成功；`train.py --num_envs 2 --max_iterations 1` 正常退出。
+- 平地直行站姿改动：`flat_straight_stance` 已加入 `RewardsCfg`；按默认姿态 FK 得到四轮 xy 为 `(±0.281822, ±0.206179)`，3 cm deadband 内不罚；`py_compile` 和 rough/flat env cfg 实例化通过。
 - K204 指令语义：固定 `yaw_rate=0.2`、保持 1 s 时，heading target 约 1 s 后累计 0.14 rad，`wz≈0.145`；阈值后滤波衰减、目标锁存，`wz` 继续平滑收敛；`train.py` 和 `play.py --manual` 冒烟正常。
 - 旧模型实测：2 m/s 直行 base z 0.439、后腿偏离默认姿态；0.2 rad/s 连续指令转约 0.5 rad 后停住，横向 0.4 m/s 指令下实际侧向速度接近 0。
 - ONNX：导出图 IO 为 `[batch,354]→[batch,16]`；ONNXRuntime 与 torch 前向 max diff ≈ 1.5e-7。
 - 本轮楼梯落脚改造按用户要求未跑仿真冒烟；只做了 `py_compile`、配置实例化和指令/课程静态检查，训练验证留到下一轮。
+- 5600 轮后的站姿/台阶姿态改动按用户要求未跑仿真；只做了默认轮心几何、奖励项实例化、stance/pitch 数值检查，以及 2.0 m/s 楼梯指令范围检查。

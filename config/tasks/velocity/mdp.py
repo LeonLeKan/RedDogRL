@@ -26,12 +26,14 @@ from config.red_dog_cfg import (
     ACTION_CLIP,
     ACTION_SCALE,
     COMMAND_SCALE,
+    DEFAULT_WHEEL_XY,
     DOF_VEL_SCALE,
     JOINT_NAMES,
     OBS_FRAME_DIM,
     OBS_HISTORY,
     OMEGA_SCALE,
     PHASE_CYCLE_TIME,
+    WHEELBASE,
 )
 
 from .stair_course import get_stair_course
@@ -41,6 +43,7 @@ from .stair_course import get_stair_course
 # ------------------------------------------------------------------------------------------------
 
 FLAT = 0
+STAIRS = 1
 gait_level: float = 0.0
 """Global gait curriculum scalar in [0, 1]; flat terrain keeps it at 0."""
 
@@ -383,6 +386,34 @@ class WheelContactLoss(ManagerTermBase):
         return self.course.contact_loss
 
 
+class StairPitchPosture(ManagerTermBase):
+    """Encourage the body to pitch with the stair slope while moving along the flight.
+
+    A level body makes the front/rear wheels fight the riser.  The target is the slope
+    implied by one riser over the wheelbase, signed by travel direction; lateral/turn
+    commands do not get a pitch target.
+    """
+
+    def __init__(self, cfg: RewTerm, env):
+        super().__init__(cfg, env)
+        self.course = get_stair_course(env, cfg.params["sensor_cfg"], cfg.params["asset_cfg"])
+
+    def __call__(self, env, command_name, sensor_cfg, asset_cfg, std: float = 0.15):
+        self.course.update()
+        command = env.command_manager.get_command(command_name)
+        along = command[:, 0] * self.course.direction
+        target = torch.atan(self.course.step_height / WHEELBASE) * torch.sign(along)
+        pitch = torch.asin(
+            torch.clamp(-env.scene[asset_cfg.name].data.projected_gravity_b.torch[:, 0], min=-1.0, max=1.0)
+        )
+        gate = (
+            self.course.is_stair
+            & (torch.abs(along) > 0.2)
+            & (self.course.relief > 0.05)
+        )
+        return torch.exp(-torch.square((pitch - target) / std)) * gate.float()
+
+
 def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
     asset: RigidObject = env.scene[asset_cfg.name]
     return torch.square(asset.data.root_lin_vel_b.torch[:, 2])
@@ -393,9 +424,64 @@ def ang_vel_xy_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
     return torch.sum(torch.square(asset.data.root_ang_vel_b.torch[:, :2]), dim=1)
 
 
-def flat_orientation_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+def terrain_orientation_l2(
+    env,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    stair_pitch_deadband: float = 0.30,
+    stair_pitch_scale: float = 0.25,
+):
+    """Keep the body level on flat ground, but let it pitch on stairs.
+
+    Roll is still penalized on stairs; only pitch is released inside the deadband so the
+    body can follow a 5-10 cm riser without fighting a -30 leveling term.
+    """
     asset: RigidObject = env.scene[asset_cfg.name]
-    return torch.sum(torch.square(asset.data.projected_gravity_b.torch[:, :2]), dim=1)
+    gravity = asset.data.projected_gravity_b.torch
+    pitch = torch.asin(torch.clamp(-gravity[:, 0], min=-1.0, max=1.0))
+    roll = torch.asin(torch.clamp(-gravity[:, 1], min=-1.0, max=1.0))
+    flat = torch.square(pitch) + torch.square(roll)
+    pitch_error = torch.clamp(torch.abs(pitch) - stair_pitch_deadband, min=0.0)
+    stair = torch.square(roll) + stair_pitch_scale * torch.square(pitch_error)
+    return torch.where(_terrain_category(env) == STAIRS, stair, flat)
+
+
+def flat_straight_stance(
+    env,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    deadband: float = 0.03,
+    scale: float = 0.05,
+    speed_threshold: float = 0.5,
+    lateral_threshold: float = 0.1,
+    yaw_threshold: float = 0.1,
+):
+    """Penalize wheel centers moving away from the nominal stance in flat straight running.
+
+    This covers both a front/rear axle that shifts sideways and a wheelbase that shrinks:
+    it compares the actual wheel centers in the body frame with the K204 default-pose
+    centers, with a deadband so normal leg compliance is free.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    gate = (
+        (_terrain_category(env) == FLAT)
+        & (torch.abs(command[:, 0]) > speed_threshold)
+        & (torch.abs(command[:, 1]) < lateral_threshold)
+        & (torch.abs(command[:, 2]) < yaw_threshold)
+    )
+
+    relative = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, :] - asset.data.root_pos_w.torch[:, None, :]
+    quat = asset.data.root_quat_w.torch[:, None, :].expand(-1, len(asset_cfg.body_ids), -1)
+    wheel_b = quat_apply_inverse(quat, relative)
+
+    nominal = getattr(env, "_reddog_nominal_wheel_xy", None)
+    if nominal is None:
+        nominal = torch.tensor(DEFAULT_WHEEL_XY, dtype=wheel_b.dtype, device=wheel_b.device)
+        env._reddog_nominal_wheel_xy = nominal
+    error = wheel_b[:, :, :2] - nominal
+    excess = torch.clamp(torch.abs(error) - deadband, min=0.0)
+    penalty = torch.sum(torch.square(excess / scale), dim=(1, 2))
+    return penalty * gate.float()
 
 
 def base_height_l2(
@@ -514,47 +600,6 @@ def joint_pos_penalty_except_turn_side_cmd(
         )
         reward = reward * scale
     return reward
-
-
-def high_speed_joint_mirror(
-    env,
-    command_name: str,
-    asset_cfg: SceneEntityCfg,
-    mirror_groups,
-    speed_threshold: float = 1.0,
-    ang_threshold: float = 0.1,
-):
-    """Penalize front/rear posture asymmetry when running straight at high speed.
-
-    redDog's default pose has ``q_front = -q_rear`` on each side, so the sum of the
-    two joint angles is zero at the nominal wheelbase.  At 2 m/s the policy otherwise
-    pulls the rear legs forward (shrinking the wheelbase) and lowers the base; this
-    sign-aware sum is the redDog form of M20's ``joint_mirror`` idea.
-    """
-    asset: Articulation = env.scene[asset_cfg.name]
-    cache_name = "_reddog_front_rear_mirror_ids"
-    cache = getattr(env, cache_name, None)
-    if cache is None:
-        cache = [
-            (
-                asset.find_joints(front_names, preserve_order=True)[0],
-                asset.find_joints(rear_names, preserve_order=True)[0],
-            )
-            for front_names, rear_names in mirror_groups
-        ]
-        setattr(env, cache_name, cache)
-
-    reward = torch.zeros(env.num_envs, device=env.device)
-    for front_ids, rear_ids in cache:
-        diff = asset.data.joint_pos.torch[:, front_ids] + asset.data.joint_pos.torch[:, rear_ids]
-        reward += torch.sum(torch.square(diff), dim=1)
-    reward = reward / len(cache)
-
-    command = env.command_manager.get_command(command_name)
-    gate = (torch.linalg.norm(command[:, :2], dim=1) > speed_threshold) & (
-        torch.abs(command[:, 2]) < ang_threshold
-    )
-    return reward * gate.float()
 
 
 def feet_air_time_ang_z_cmd_M20(

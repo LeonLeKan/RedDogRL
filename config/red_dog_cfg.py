@@ -88,6 +88,16 @@ HIPX_JOINT_NAMES = [name for name in JOINT_NAMES if name.endswith("_hipx_joint")
 HIPY_JOINT_NAMES = [name for name in JOINT_NAMES if name.endswith("_hipy_joint")]
 KNEE_JOINT_NAMES = [name for name in JOINT_NAMES if name.endswith("_knee_joint")]
 
+# Wheel centers in base_link at the K204 default pose, same fl/fr/hl/hr order as
+# WHEEL_BODY_NAMES.  Forward kinematics of the URDF (xy only; z = -0.3805).
+DEFAULT_WHEEL_XY = (
+    (0.281822, 0.206179),
+    (0.281822, -0.206179),
+    (-0.281822, 0.206179),
+    (-0.281822, -0.206179),
+)
+WHEELBASE = 2.0 * DEFAULT_WHEEL_XY[0][0]
+
 ACTION_SCALE = [0.125, 0.25, 0.25, 5.0] * 4
 """Per-joint action scale in ``JOINT_NAMES`` order (design.md section 2.2)."""
 
