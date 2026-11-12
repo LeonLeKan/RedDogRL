@@ -41,6 +41,14 @@ python train.py --task RedDog-Velocity-Flat-v0
 # P2：平地 + 台阶 0.05-0.10 m
 python train.py --task RedDog-Velocity-Rough-v0
 
+# 从当前平地策略迁移到 rough，单独建立 rough 训练目录
+python train.py --task RedDog-Velocity-Rough-v0 \
+    --checkpoint logs/him_ppo/red_dog_him_flat/2026-11-09_21-39-11_revert_to_heading_v2/model_1999.pt \
+    --run_name from_flat_heading_v2_stair_lift --max_iterations 12000 \
+    --learning_rate 3e-4
+
+# rough 迁移阶段先限制在 terrain row 0-3，确认台阶抬腿稳定后再提高上限
+
 # 小规模冒烟
 python train.py --task RedDog-Velocity-Flat-v0 --num_envs 64 --max_iterations 20
 
@@ -104,7 +112,7 @@ target encoder 和 prototype 只在训练时使用。
 - 16 维动作，按每腿 `hipx, hipy, knee, wheel`；scale `0.125/0.25/0.25/5.0`；clip ±100。
 - 59 维帧 × 6，**newest 在 head**；观测顺序 cmd 3 → phase 2 → omega 3 → gravity 3 →
   q16（轮位置置 0）→ dq16 → last action 16。
-- 指令缩放 `(2, 2, 1.0)`，omega `0.25`，dq `0.05`；heading 模式，stiffness 1.0，clamp ±1。
+- 指令缩放 `(2, 2, 1.0)`，omega `0.25`，dq `0.05`；heading 模式，stiffness 1.0，clamp ±0.8。
 - 横移：纯横移 10%，组合桶同时给 vx+vy；vy 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s，
   组合桶 `vx≥1.0` 时 `vy=0`（HIMLoco 规则）。
 - 执行器 80/2/0.6，76.4/12.57，21.6/79.3；50 Hz，phase 0.5 s。

@@ -40,6 +40,7 @@ from config.red_dog_cfg import (
 # Gait curriculum scalar (design.md section 4.7)
 # ------------------------------------------------------------------------------------------------
 
+FLAT = 0
 gait_level: float = 0.0
 """Global gait curriculum scalar in [0, 1]; flat terrain keeps it at 0."""
 
@@ -335,11 +336,17 @@ def command_gait_level(
     side = (torch.abs(command[:, 1]) > side_threshold) & (
         torch.linalg.norm(torch.stack((command[:, 0], command[:, 2]), dim=1), dim=1) < lin_threshold
     )
+    terrain_lift = (_terrain_category(env) != FLAT) & (torch.abs(command[:, 0]) > side_threshold)
     # Keep turning/lateral lift available on flat terrain, but let the terrain curriculum
     # strengthen it instead of switching the full gait reward on at the first turn sample.
-    turn_side = turn | side
-    turn_side_level = 0.5 + 0.5 * level
-    return torch.where(turn_side, torch.maximum(level, turn_side_level), level)
+    lift_command = turn | side | terrain_lift
+    lift_level = 0.5 + 0.5 * level
+    return torch.where(lift_command, torch.maximum(level, lift_level), level)
+
+
+def _terrain_lift_command(env, command: torch.Tensor, threshold: float = 0.1) -> torch.Tensor:
+    """Identify forward/backward motion that needs wheel clearance on generated terrain."""
+    return (_terrain_category(env) != FLAT) & (torch.abs(command[:, 0]) > threshold)
 
 
 def lin_vel_z_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
@@ -548,7 +555,11 @@ def feet_air_time_ang_z_cmd_M20(
     state["max_air_height"] = torch.where(in_contact, foot_height, max_air_height)
 
     command = env.command_manager.get_command(command_name)
-    lift_cmd = (torch.abs(command[:, 2]) > cmd_threshold) | (torch.abs(command[:, 1]) > cmd_threshold)
+    lift_cmd = (
+        (torch.abs(command[:, 2]) > cmd_threshold)
+        | (torch.abs(command[:, 1]) > cmd_threshold)
+        | _terrain_lift_command(env, command, cmd_threshold)
+    )
     reward *= lift_cmd
     return reward * command_gait_level(env, command_name)
 
@@ -695,12 +706,14 @@ def wheel_contact(
     yaw_threshold: float = 0.1,
     side_threshold: float = 0.1,
 ):
-    """Reward wheel support except when a lift gait is requested."""
+    """Reward wheel support on flat terrain while leaving room for stair clearance."""
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
     in_contact = contact_sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids] > 0.0
     command = env.command_manager.get_command(command_name)
-    lift_command = (torch.abs(command[:, 2]) > yaw_threshold) | (
-        torch.abs(command[:, 1]) > side_threshold
+    lift_command = (
+        (torch.abs(command[:, 2]) > yaw_threshold)
+        | (torch.abs(command[:, 1]) > side_threshold)
+        | _terrain_lift_command(env, command, side_threshold)
     )
     return in_contact.float().mean(dim=1) * (~lift_command).float()
 
@@ -713,7 +726,7 @@ def feet_clearance(
     target_height: float = 0.075,
     forward_threshold: float = 0.1,
 ):
-    """HIMLoco-style swing clearance, gated by the wheel's lateral speed.
+    """HIMLoco-style swing clearance, gated by the wheel's horizontal speed.
 
     ``lift`` is the wheel centre height above its nominal body-frame height (0.3805 m below the
     base).  Only airborne wheels that are moving are penalized for not reaching ``target_height``.
@@ -737,7 +750,9 @@ def feet_clearance(
 
     missing = torch.clamp(target_height - lift, min=0.0)
     command = env.command_manager.get_command(command_name)
-    gate = (command[:, 0] > forward_threshold) & (gait_level_tensor(env) > 0.1)
+    gate = (torch.abs(command[:, 0]) > forward_threshold) & (
+        command_gait_level(env, command_name) > 0.1
+    )
     return torch.sum(missing * lateral_speed * in_air.float(), dim=1) * gate.float()
 
 
@@ -817,8 +832,13 @@ def terrain_out_of_bounds(
 # ------------------------------------------------------------------------------------------------
 
 
-def terrain_levels_vel(env, env_ids, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
-    """M20 terrain curriculum; also updates the global gait level."""
+def terrain_levels_vel(
+    env,
+    env_ids,
+    max_level: int = 3,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """M20 terrain curriculum with a transfer-stage difficulty ceiling."""
     asset: Articulation = env.scene[asset_cfg.name]
     terrain = env.scene.terrain
     # At env construction the curriculum runs before the first reset places the robot on its
@@ -830,7 +850,10 @@ def terrain_levels_vel(env, env_ids, asset_cfg: SceneEntityCfg = SceneEntityCfg(
     command = env.command_manager.get_command("base_velocity")
     distance = torch.linalg.norm(asset.data.root_pos_w.torch[env_ids, :2] - env.scene.env_origins[env_ids, :2], dim=1)
     move_up = distance > terrain.cfg.terrain_generator.size[0] / 2
-    move_down = distance < torch.linalg.norm(command[env_ids, :2], dim=1) * env.max_episode_length_s * 0.5
+    move_up &= terrain.terrain_levels[env_ids] < max_level
+    expected = torch.linalg.norm(command[env_ids, :2], dim=1) * env.max_episode_length_s * 0.5
+    expected = torch.minimum(expected, torch.full_like(expected, terrain.cfg.terrain_generator.size[0] * 0.5))
+    move_down = distance < expected
     move_down *= ~move_up
     terrain.update_env_origins(env_ids, move_up, move_down)
     mean_level = terrain.terrain_levels.float().mean()

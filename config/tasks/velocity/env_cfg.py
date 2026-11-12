@@ -366,7 +366,9 @@ class RewardsCfg:
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=LEG_BODY_NAMES, preserve_order=True),
         },
     )
-    bad_orientation_penalty = RewTerm(func=mdp.bad_orientation_penalty, weight=-1e3)
+    # Rough transfer already has debounced orientation/base-contact terminations. Keep a
+    # finite fall penalty without letting a short burst of failures dominate PPO updates.
+    bad_orientation_penalty = RewTerm(func=mdp.bad_orientation_penalty, weight=-250.0)
 
     # redDog stair additions
     wheel_contact = RewTerm(
@@ -536,7 +538,9 @@ class EventCfg:
 
 @configclass
 class CurriculumCfg:
-    terrain_levels = CurrTerm(func=mdp.terrain_levels_vel)
+    # The flat-to-rough transfer starts with the first four terrain rows. Raise this ceiling
+    # after the policy shows reliable stair clearance instead of letting it jump to row 4+.
+    terrain_levels = CurrTerm(func=mdp.terrain_levels_vel, params={"max_level": 3})
     gait_level = CurrTerm(func=mdp.gait_level_curve)
 
 

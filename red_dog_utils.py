@@ -24,6 +24,7 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--num_envs", type=int, default=None, help="Number of environments.")
     group.add_argument("--seed", type=int, default=None, help="Environment and torch seed.")
     group.add_argument("--max_iterations", type=int, default=None, help="Training iterations.")
+    group.add_argument("--learning_rate", type=float, default=None, help="Override PPO/HIM learning rate.")
     group.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file or run directory.")
     group.add_argument("--run_name", type=str, default="", help="Suffix for the generated run folder.")
     group.add_argument("--num_steps", type=int, default=1000, help="Playback steps (play only).")
@@ -44,6 +45,8 @@ def apply_cli(env_cfg, train_cfg, args: argparse.Namespace) -> None:
     if args.seed is not None:
         env_cfg.seed = args.seed
         train_cfg.seed = args.seed
+    if args.learning_rate is not None:
+        train_cfg.learning_rate = args.learning_rate
     device = getattr(args, "device", None)
     if device is not None:
         env_cfg.sim.device = device

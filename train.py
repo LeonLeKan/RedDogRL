@@ -71,6 +71,12 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
         print(f"[INFO] loading checkpoint: {checkpoint}")
         state = torch.load(checkpoint, map_location=env.device, weights_only=False)
         ppo.load_state_dict(state)
+        if args_cli.learning_rate is not None:
+            ppo.learning_rate = args_cli.learning_rate
+            for group in ppo.policy_optimizer.param_groups:
+                group["lr"] = args_cli.learning_rate
+            for group in ppo.actor.estimator.optimizer.param_groups:
+                group["lr"] = args_cli.learning_rate
         start_iteration = int(state.get("iteration", -1)) + 1
 
     writer = read_log_dir(log_dir)
@@ -148,7 +154,13 @@ if __name__ == "__main__":
 
         if args_cli.checkpoint is not None:
             checkpoint = utils.resolve_checkpoint(args_cli.checkpoint, train_cfg.experiment_name)
-            log_dir = os.path.dirname(os.path.abspath(checkpoint))
+            # A named run creates a separate experiment directory, which is useful when
+            # transferring a flat-ground checkpoint to the rough task. With no run name,
+            # preserve the existing resume-in-place behavior.
+            if args_cli.run_name:
+                log_dir = utils.run_dir(train_cfg.experiment_name, args_cli.run_name)
+            else:
+                log_dir = os.path.dirname(os.path.abspath(checkpoint))
         else:
             log_dir = utils.run_dir(train_cfg.experiment_name, args_cli.run_name)
 

@@ -121,7 +121,7 @@ knee 目标 = -0.8536 + action × 0.5，action 被裁到 ±1 → 目标只能到
 - **`wheel_vel_penalty` / `joint_mirror` / `action_smooth_l2`**：M20 的 `joint_mirror` 用差值，且代码里每组只取第一个关节（实际只约束 hipx），对 redDog 左右反号的约定不成立；用 Project1 的 `leg_action_symmetry`（求和）代替。
 - **`RandomPDActuator`**（`actuator/PDActuator.py`）：电机强度、位置偏置、力矩-转速饱和；如果实机电机有明显力矩-转速曲线，值得加。
 - **`gait_level` 与地形等级耦合**：如果地形课程推进慢，步态奖励会一直为 0；要确认台阶等级能升上去。
-- **`bad_orientation_penalty=-1e3`**：能替代接触终止，但 terminal 步的巨大负值会影响 value，建议只在训练后期加。
+- **`bad_orientation_penalty`**：rough 已有姿态和机身接触终止，使用有限权重可避免失败批次把 value 更新推向发散。
 
 ### 2.4 不要照搬
 

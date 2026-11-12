@@ -216,7 +216,7 @@
 - 因为 rough 里混入了 flat，基础 `gait_level` 必须按 env 的地形类别覆盖：**flat 子地形恒为 0，stairs/rough 用全局值**。纯转向和纯横移在 flat 上使用 0.5 起步的抬腿奖励，再随课程升至 1.0。M20 靠 flat/rough 两个任务避免这个问题；红狗用一个 rough 任务，需要这一层覆盖。
 - 台阶尺寸参考 HIMLoco + 旧 K204 的 10 cm；本阶段训练 0.05–0.10，评估 0.10；15 cm 暂不作为目标。
 - 训练用金字塔台阶；评估另做直楼梯（10 级、0.10/0.30）。
-- 地形课程 `curriculum=True`；从头训练 `max_init_terrain_level=0–2`；从旧模型续训 3–5（M20/HIMLoco 默认 5 是 warm start，不算课程本身）。
+- 地形课程 `curriculum=True`；rough 迁移阶段从 `max_init_terrain_level=0–2` 开始，课程上限先锁在 terrain row 3；台阶抬腿稳定后再提高上限。
 
 ### 4.3 指令桶（K204 直接角速度模式）
 
@@ -276,16 +276,16 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 | `feet_slide_ang_z_cmd` | -2.0 | -2.0，只在原地转 | 锁定 |
 | `contact_forces` | -1.5e-4 | -1.5e-4，轮 >100 N | 锁定 |
 | `undesired_contacts` | -1.0 | -1.0，腿 link | 锁定 |
-| `bad_orientation_penalty` | -1e3 | -1e3 | 锁定 |
-| `wheel_contact` | 无 | **0.1–0.5，只平地；台阶关闭** | 建议 |
-| `low_speed_wheel_contact` | 无 | **0.5，非平地；`norm(cmd_xy)<0.2 && \|wz\|<0.1` 时奖励四轮接触比例** | P0 |
+| `bad_orientation_penalty` | -1e3 | **-250**；rough 已有姿态/机身接触终止，保留有限摔倒惩罚 | 调整 |
+| `wheel_contact` | 无 | **0.1–0.5，只平地；台阶前进时关闭** | 建议 |
+| `low_speed_wheel_contact` | 无 | 已合并到 `wheel_contact`；台阶前进时关闭全轮接触奖励 | 已合并 |
 | 前向 clearance（HIMLoco） | 无 | 轮心高度目标 0.05–0.10，横向速度门控，-0.01；高地形/gait_level | 建议 |
 | `stumble`（HIMLoco） | 无 | -0.5，水平力 > 5×垂直力；台阶 | 建议 |
 | `is_terminated` | 0 | 0 | 锁定 |
 
 - 奖励总量里 `+10`、`+2`、`+5` 是正向奖励，不是惩罚；不要和 `-30` 的 orientation 混为一谈。
 - 台阶上 `hipy/knee` 的 0.1 门控是“能上台阶”的关键，但只应在**行走/转向**时生效；停车/低速（`||cmd_xy||<0.2 && |wz|<0.1`）恢复 1.0，避免停在台阶上抬腿。
-- `low_speed_wheel_contact` 是台阶/崎岖低速停车的四轮接地软约束；原地转时 `|wz|≥0.1` 关闭，允许对角腿离地。
+- `wheel_contact` 只在平地提供四轮接地奖励。台阶前进和原地转向都允许对角腿离地。
 - `flat_orientation` 是“机身水平”先验；M20 用 -50，红狗先 -30，观察 10 cm 台阶是否因腿力矩/行程不足而必须俯仰。
 - 高速姿态问题的实测：2 m/s 直行时 base z 从 0.4755 降到约 0.439，后腿关节偏离默认值（同侧前后腿不再满足 `q_front = -q_rear`），左右轮心 x 也不再对称。`high_speed_joint_mirror` 是 M20 `joint_mirror` 思路的红狗版：默认姿态同侧前后腿反号，所以惩罚 `q_front+q_rear`，直接约束轴距；只在高速度直行时生效，转弯和台阶仍允许非对称。
 
@@ -333,7 +333,7 @@ K204 部署的 Q/E 不是“航向目标跳变”，而是：**yaw-rate 输入 �
 
 | 课程 | 参考 | 机制 |
 | --- | --- | --- |
-| 地形等级 | **M20** `terrain_levels_vel` | 走出 `size/2` 升级；走不到 `abs(cmd)×T×0.5` 降级 |
+| 地形等级 | **M20** `terrain_levels_vel` | 走出 `size/2` 升级；降级距离按 `abs(cmd)×T×0.5` 截到 `size/2`；rough 迁移阶段上限 row 3 |
 | 步态等级 | **M20** `gait_level` | 全局 `exp(mean-3)`；**按 env 地形类别覆盖：flat=0，stairs/rough=全局值**；纯转向/横移在 flat 使用 0.5→1.0 的抬腿奖励；缩放 air-time/rotation/feet_slide |
 | 指令桶 | **M20 固定比例** + **K204 yaw-rate 语义** | 固定比例；原地转 20%、yaw rate 0.1–0.8 保持 1–2.5 s；纯横移 10%；直行/组合各半后退（后退 ≤1.0）；组合桶同时给 vx+vy（\|vx\|≥1.0 时 vy=0）；精度桶 0.1–0.3；高速桶 1.5–2.0，1/3 直行、1/3 0.05–0.1、1/3 0.1–0.3；0.5 Hz 低通 + heading target 积分 |
 | 地形限速 | **新增**（M20/HIMLoco 都没有） | vx：flat 2.0 / stairs 0.5 / rough 1.0；vy：0.4 / 0.2 / 0.3 |

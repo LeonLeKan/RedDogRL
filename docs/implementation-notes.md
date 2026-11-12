@@ -16,12 +16,12 @@
 | 横向速度 `vy` | §4.3 现在定义：纯横移 10%，组合桶同时给 vx+vy | 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s；组合桶 `\|vx\|≥1.0` 时 `vy=0` | 参考 M20 的 normal bucket（56% 同时采样 vx/vy）和 HIMLoco 的 `|vx|≥1.0` 零 vy 规则；横移上限约为 M20/HIMLoco（±1.0）的 1/3–2/5 |
 | 动作延迟 | §2.3/§4.6 写 `max_delay=1`，同时写“0–20 ms” | `DelayedPDActuatorCfg(min_delay=0, max_delay=1)` | IsaacLab 的 delay 单位是物理步（0.005 s），`max_delay=1` 实为 0–5 ms。选字面配置，是因为 delay buffer 初值为 0，若 `max_delay=4` 每次 reset 会让腿先向零位伸一下（实测基座抬高约 7 cm 后回落）；0–5 ms 的瞬态只有约 5 mm |
 | critic 的 53 维 | §3.2 只给总数 243 = 53 + 3 + 187 | `[ang_vel 3, gravity 3, command 3, 12 腿 q, 16 dq, 16 last_action]` = 53，再接真实 `base_lin_vel 3` 和 `height_scan 187` | 轮子绝对角度恒为 0，M20 的 16 维 q 里 4 个轮位置没有信息；用 12 维腿 q 保持 53 的总数，且速度在 `[53:56]` 供 HIM 目标使用 |
-| 前向 clearance | §4.4 只写“轮心高度目标 0.05–0.10，横向速度门控，-0.01” | 摆动轮相对机身标称高度（`0.4755 - 0.095`）的抬升不足 0.075 m 时，按轮子相对机身的横向速度加权；仅在轮子离地、前进命令 > 0.1、`gait_level > 0.1` 时生效 | 直接照搬 HIMLoco 的 `height_error × foot_lateral_vel` 结构；用“抬升”而不是绝对高度，避免平地/台阶基准不同 |
+| 前向 clearance | §4.4 只写“轮心高度目标 0.05–0.10，横向速度门控，-0.01” | 摆动轮相对机身标称高度（`0.4755 - 0.095`）的抬升不足 0.075 m 时，按轮子相对机身的水平速度加权；仅在生成地形前后运动、轮子离地、命令步态等级 > 0.1 时生效 | 直接照搬 HIMLoco 的 `height_error × foot_lateral_vel` 结构，并把 gate 扩展到台阶前进；用“抬升”而不是绝对高度，避免平地/台阶基准不同 |
 | 初始根位姿 | §4.1 只给“出生高度 0.4755 + 2–5 mm” | x/y ±0.2 m，z +2–5 mm，roll/pitch ±0.3 rad，yaw ±π，速度 x/y ±0.2、roll/pitch ±0.05 | 台阶中心平台 1.5 m 宽（±0.75 m），轮心相对 root 最远约 0.30 m；±0.5 m 在 9 级台阶会把轮子放到第一级台阶内部（实测右前轮卡死并导致长期抬轮），±0.2 m 留出轮宽余量；roll/pitch 取 M20 的值 |
 | 停车命令 | §4.3 只写停车桶 yaw 输入为 0 | `is_standing_env=True`，每步 `(vx, vy, wz)=0`；原地转桶 `vx=vy=0` 但 `is_standing_env=False`，保留 heading 控制器的 `wz` | 参考 IsaacLab `UniformVelocityCommand`/rl_training M20：停车时机器人 yaw 漂移会让 heading 控制器输出 `wz`，策略无法区分“保航向”和“转向指令”，会触发 rotation/air-time 奖励并抬腿。只有真正停车桶清零；原地转必须保留 `wz`，不能按线速度是否为 0 判断 |
 | K204 转向语义 | §4.3 原写固定 Δψ 桶 | yaw-rate 输入 **±0.1–0.8 rad/s**，0.5 Hz 低通，保持 1–2.5 s，积分进连续 `heading_target`；松键/超时后目标锁存；heading 输出上限 **±0.8 rad/s** | K204 `keyboard_interface.hpp` 的 `heading_target_scale_ += filtered_yaw_*dt`、`max_yaw=0.8`、0.5 Hz；训练侧保留未包角的目标，避免持续转向跨过 π 时反向跳变 |
 | 后退指令 | §4.3 原直行/组合只有正 vx | 直行/组合各一半负 vx；后退上限 **1.0 m/s**，再受地形 cap；精度/高速桶只前进 | K204 S 键可后退；M20 `lin_vel_x` 也是 ±2 对称。后退只放在直行/组合，避免高速倒车和台阶倒车风险 |
-| 低速四轮接地 | 设计没有；原 `wheel_contact` 只平地 | 新增 `low_speed_wheel_contact`，weight 0.5，非平地；`norm(cmd_xy)<0.2 && \|wz\|<0.1` 时奖励四轮接触比例 | 台阶上停车常见 2–3 轮着地，单靠 `stand_still` 压不住；用软奖励而不是硬约束，台阶边缘允许 3/4 接触；原地转时关闭，允许对角腿离地 |
+| 低速四轮接地 | 设计没有；原 `wheel_contact` 只平地 | `wheel_contact` 保留平地接地奖励；生成地形前进和原地转向时关闭 | 台阶上需要允许摆动轮离地，避免用四轮接触奖励抵消已有抬腿项 |
 | 高地形 joint 惩罚 | §4.4 台阶 `hipy/knee` 惩罚 ×0.1 | 仅行走/转向时 ×0.1；停车/低速恢复 ×1.0 | 0.1 是为了走台阶时腿能适应台阶高度；停车/低速时恢复完整惩罚，避免停在台阶上把一条腿抬起来 |
 | `gait_level` 缩放哪些项 | §4.7 写“缩放 air-time/rotation/feet_slide” | 只缩放 `feet_air_time_ang_z_M20`、`rotation_gait_status`、`rotation_gait_symmetry`、`feet_slide_ang_z_cmd` | 严格按 §4.7；M20 还缩放 action_rate/torque/contact 等，但文档没有列，代码不扩大 |
 | 平地任务的 `gait_level` | §4.7 “平地≈0” | 基础 `gait_level` 恒为 0；纯转向/横移的抬腿项使用 0.5 起步的命令门控 | 平地直行不强制迈步，但原地转向和侧移仍保留抬腿学习信号 |
@@ -55,10 +55,10 @@
 | §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
 | §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.10/0.30；max_init 0–2；curriculum | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10，归一化后落在文档区间 |
 | §4.3 | 七类桶 10/15/20/15/10/15/15；10 s；vx 限速 2.0/0.5/1.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，\|vx\|≥1.0 时 vy=0；yaw rate 0.1–0.8 保持 1–2.5 s；0.5 Hz 低通 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；目标积分、松键锁存与 K204 对齐；观测仍只有 `wz` |
-| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | 原表权重逐项一致；新增 `low_speed_wheel_contact`（0.5，非平地，P0）和 `high_speed_joint_mirror`（-0.5，高速直行）；`track_ang_vel_z_exp` 改为转向 std 0.3 / 零指令 std 0.1；M20 的 fl↔hr 对角 `joint_mirror` 仍未直接用 |
+| §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | `wheel_contact` 只在平地生效；`high_speed_joint_mirror`（-0.5，高速直行）；生成地形前进触发已有抬腿/clearance 项；`track_ang_vel_z_exp` 改为转向 std 0.3 / 零指令 std 0.1；M20 的 fl↔hr 对角 `joint_mirror` 仍未直接用 |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
 | §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
-| §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 一致；构造阶段首次 reset 不更新等级，避免坐标系未对齐时误加一级；gait_level 按 env 地形类别覆盖，flat=0 |
+| §4.7 | terrain_levels + gait_level + 固定桶 + 地形限速 | `mdp.py`、`commands.py` | 构造阶段首次 reset 不更新等级；rough 迁移阶段 terrain row 上限为 3；降级距离截到半个 tile；gait_level 按 env 地形类别覆盖，flat=0；生成地形前进会触发已有抬腿/clearance 奖励 |
 | §5 | 验收指标 | 未写进代码 | 属于评估阶段，用 `play.py`/评估脚本完成 |
 | §6 | P0–P4 | 代码覆盖 P0 接口、P1/P2 训练；P3 还缺第二阶段 DR | 见 §3 |
 | §7.1 | 部署逐项一致 | 见 README 的“和 K204 对齐的关键点” | 一致 |
@@ -88,7 +88,7 @@
 - 指令采样（2000 个样本）：后退约 14.5%，vx ∈ [-0.997, -0.203]，无超过 -1.0 的后退样本；组合桶 vx+vy 同时非零；flat 的 |vy| ≤ 0.4、stairs ≤ 0.2、rough ≤ 0.3；|vx|≥1.0 的样本 vy=0。
 - 9 级台阶出生位姿：x/y ±0.5 m 时轮心最远可到平台边缘外（平台半宽 0.75 m），轮子会嵌进第一级台阶；改为 ±0.2 m 后实测四轮 |x|,|y| ≤ 0.38 m，均在中心平台内。
 - P0 命令：直接置 `is_standing_env=True` 后 `_update_command` 输出 `[0,0,0]`；置 False、heading 目标 +0.5 rad 时输出 `[0,0,0.5]`，停车与原地转已分开。
-- P0 训练冒烟：`train.py --num_envs 2 --max_iterations 2` 正常退出；`Reward Manager` 中已注册 `low_speed_wheel_contact`。
+- P0 训练冒烟：`train.py --num_envs 2 --max_iterations 2` 正常退出；`Reward Manager` 中已注册统一的 `wheel_contact`。
 - per-env gait：`gait_level=1`、地形类别 `[0,1,2,0]` 时 `gait_level_tensor` 输出 `[0,1,1,0]`；训练冒烟正常退出。
 - 转弯/高速姿态改动：桶比例校验通过；K204 yaw-rate 命令、0.5 Hz 低通和 heading target 积分接入；`high_speed_joint_mirror` 注册成功；`train.py --num_envs 2 --max_iterations 1` 正常退出。
 - K204 指令语义：固定 `yaw_rate=0.2`、保持 1 s 时，heading target 约 1 s 后累计 0.14 rad，`wz≈0.145`；阈值后滤波衰减、目标锁存，`wz` 继续平滑收敛；`train.py` 和 `play.py --manual` 冒烟正常。
