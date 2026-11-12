@@ -75,16 +75,16 @@
 - 原地转桶 `vx=vy=0` 但 `is_standing_env=False`，仍保留 `wz`；两者不能按线速度是否为 0 区分。
 - 指令桶、地形限速、奖励/课程见 `design.md` §4。
 - K204 转向语义：yaw-rate 输入，0.5 Hz 低通，保持 1–2.5 s，积分进 heading target；松键/超时后目标锁存。
-- 原地转 20%，yaw rate **±0.1–0.8**；精度转向 15%，yaw rate ±0.1–0.3；高速桶 1/3 直行、1/3 ±0.05–0.1、1/3 ±0.1–0.3；组合桶 ±0.1–0.5。
-- 后退：直行/组合桶各一半负 vx；前进上限 2.0、后退上限 **1.0 m/s**（K204 S 键），再受地形 cap；精度/高速桶只前进。
+- 原地转 20%，yaw rate **±0.1–0.8**；精度转向 15%，yaw rate ±0.1–0.3；高速桶 1/3 直行、1/3 ±0.05–0.1、1/3 ±0.1–0.3；组合桶 5%，±0.1–0.5。
+- 后退：直行/组合桶各一半负 vx；台阶另加 20% 负 vx 桶；前进/后退上限均 **2.0 m/s**，再受地形 cap；精度/高速桶只前进。
 - `track_ang_vel_z_exp` 权重 3.0，active yaw-rate std 0.15；**零指令 `|wz|<0.05` 且 `|vy|≤0.1` 时 std 0.1**（停车/直行抗漂移）。
-- 横移上限：flat ±0.4 / stairs ±0.2 / rough ±0.3；纯横移桶 10%；组合桶同时给 vx+vy，vx≥1.0 时 vy=0。
-- 楼梯前进：`stairs` 环境 50% 直行桶采样 **0.5–2.0 m/s**；25% 横移 ±0.15、25% 转向 ±0.3 rad/s，不采 stop。
+- 横移：纯横移 **20%**；上限 flat 0.4 / stairs 0.2 / rough 0.3，纯横移下限 flat 0.2 / stairs 0.12 / rough 0.15；组合桶 5% 同时给 vx+vy，vx≥1.0 时 vy=0。上限不超 K204 键盘 0.2×2.0=0.4。
+- 楼梯：40% 前进 **0.5–2.0 m/s**、20% 后退 **0.5–2.0 m/s**、20% 横移 ±0.15–0.2、20% 转向（vx 0.3、yaw ±0.3 rad/s），不采 stop。
 - 平地直行站姿：`flat_straight_stance` weight -0.5，`|vx|>0.5 && |vy|<0.1 && |wz|<0.1`、只 flat；四轮轮心相对机身的 xy 与默认位姿（±0.281822 / ±0.206179）比较，deadband 0.03、误差尺度 0.05。
-- 楼梯姿态：`terrain_orientation_l2` weight -30；flat 压 pitch/roll；stairs 只压 roll，pitch 在 ±0.30 rad 内不罚、超出 ×0.25；`stair_pitch_posture=+0.5`，沿台阶方向运动时 pitch 目标 `atan(step_height/0.5636)`。
+- 楼梯姿态：`terrain_orientation_l2` weight -30；flat 压 pitch/roll；stairs 只压 roll，pitch 在 ±0.40 rad 内不罚、超出 ×0.25；`stair_pitch_posture=+0.5`，按前/后轮台阶高度差跟踪 pitch（相邻台阶约 `atan(step_height/0.5636)`），横移/转向不要求。
 - 楼梯落脚：`supported_stair_progress=0.5`（每个轮子首次落到更高台阶，四轮平均后再乘权重）、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`（只楼梯，带一步接触滞回）。台阶前进**不使用** `feet_air_time`/`feet_clearance`。
 - 平地转向/横移：`feet_air_time_ang_z_M20` 保留 +10（threshold 0.2），只对 `flat` 的 yaw/vy 指令生效；`rotation_gait_*` 同样只对 flat 生效；`wheel_contact=0.3` 只平地处生效。
-- 楼梯课程：`required_stair_steps=(3,4,6,7,8,9,9,9,9,9)`，按 `best >= required` 升级；非楼梯仍按距离；`terrain_levels` 上限 row 9，`max_init_terrain_level=1`。
+- 楼梯课程：`required_stair_steps=(3,4,6,7,8,9,9,9,9,9)`，台阶 0.05–0.20 m；按 `best >= required` 升级；非楼梯仍按距离；`terrain_levels` 上限 row 9，`max_init_terrain_level=1`。
 - rough 摔倒惩罚：`bad_orientation_penalty=-250`，与姿态和机身接触终止配合。
 - `wheel_contact` weight 0.3，只平地生效；楼梯用 `wheel_contact_loss`，不奖励四轮持续接触。
 - 台阶 `hipy/knee` 的 0.1 缩放只在行走/转向时生效；停车/低速恢复 1.0。
@@ -93,5 +93,5 @@
 ## 7. 部署
 
 - ONNX 输入 `[batch, 354]`，输出 `[batch, 16]`；图内含 encoder + actor；target/prototype 不导出。
-- K204 runner 不改；部署前在 MuJoCo 跑站立、0.2 rad/s 斜坡、2 m/s、10 cm 台阶（15 cm 后续）。
+- K204 runner 不改；部署前在 MuJoCo 跑站立、0.2 rad/s 斜坡、2 m/s、20 cm 台阶（10 cm 基线）。
 - 必须对齐：16 默认姿态、4 组 kp/kd、16 动作 scale、clip 100、观测顺序/缩放、6 帧 newest-first、q16 四个零、phase 0.5 s、动作每腿 4 维。

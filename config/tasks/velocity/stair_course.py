@@ -10,8 +10,6 @@ The same state also drives stair-specific curriculum promotion and the posture r
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from config.red_dog_cfg import STAND_HEIGHT, WHEEL_RADIUS
@@ -63,13 +61,19 @@ class StairCourse:
         self.vertical_scale = float(generator.vertical_scale)
         self.map_half = float(generator.size[0]) / 2.0
 
-        # Match the integer-grid pyramid used by IsaacLab's stair terrain.
-        pixels = int(float(generator.size[0]) / self.horizontal_scale)
+        # Match the integer-grid pyramid used by IsaacLab's stair terrain.  The stair
+        # generator first removes its own border from the tile, then computes
+        # ``floor((terrain_size - platform_width) / (2 * step_width)) + 1``.  Using
+        # the full generator tile here would turn this 8 m tile into two inferred
+        # risers even though the generated mesh has ten.
+        tile_pixels = int(round(float(generator.size[0]) / self.horizontal_scale))
+        border_pixels = int(round(float(stairs.border_width) / self.horizontal_scale))
+        pixels = tile_pixels - 2 * border_pixels
         width = int(round(float(stairs.step_width) / self.horizontal_scale))
         platform = int(round(float(stairs.platform_width) / self.horizontal_scale))
         self.step_width = width * self.horizontal_scale
-        self.risers = math.ceil((pixels - platform) / (2 * width))
-        self.platform_half = (pixels / 2.0 - self.risers * width) * self.horizontal_scale
+        self.risers = (pixels - platform) // (2 * width) + 1
+        self.platform_half = 0.5 * platform * self.horizontal_scale
         self.required_steps = torch.tensor(
             env.cfg.stair_required_steps, dtype=torch.float, device=self.device
         )

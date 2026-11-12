@@ -70,14 +70,14 @@ RED_DOG_TERRAINS_CFG = TerrainGeneratorCfg(
         "flat": MeshPlaneTerrainCfg(proportion=0.18),
         "stairs_up": MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.21,
-            step_height_range=(0.05, 0.10),
+            step_height_range=(0.05, 0.20),
             step_width=0.30,
             platform_width=1.5,
             border_width=0.5,
         ),
         "stairs_down": MeshPyramidStairsTerrainCfg(
             proportion=0.21,
-            step_height_range=(0.05, 0.10),
+            step_height_range=(0.05, 0.20),
             step_width=0.30,
             platform_width=1.5,
             border_width=0.5,
@@ -271,7 +271,7 @@ class RewardsCfg:
     terrain_orientation_l2 = RewTerm(
         func=mdp.terrain_orientation_l2,
         weight=-30.0,
-        params={"stair_pitch_deadband": 0.30, "stair_pitch_scale": 0.25},
+        params={"stair_pitch_deadband": 0.40, "stair_pitch_scale": 0.25},
     )
     base_height_l2 = RewTerm(
         func=mdp.base_height_l2,
@@ -585,7 +585,7 @@ class RedDogVelocityEnvCfg(ManagerBasedRLEnvCfg):
     terminations: TerminationsCfg = TerminationsCfg()
     events: EventCfg = EventCfg()
     curriculum: CurriculumCfg = CurriculumCfg()
-    # Required whole-body stair progress per terrain row.  Row 9 is the 10 cm target;
+    # Required whole-body stair progress per terrain row.  Row 9 is the 20 cm target;
     # the first rows are short flights so the stair course can promote early.
     stair_required_steps: tuple[int, ...] = (3, 4, 6, 7, 8, 9, 9, 9, 9, 9)
 

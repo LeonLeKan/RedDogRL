@@ -213,7 +213,7 @@ class RedDogVelocityCommand(CommandTerm):
         lateral_cap = torch.tensor(cfg.lateral_speed_cap, dtype=torch.float, device=self.device)[category]
         backward_cap = torch.full_like(cap, cfg.backward_speed_limit)
 
-        # straight: forward 0.5-2.0 m/s, backward 0.5-1.0 m/s (K204 S-key limit).
+        # straight: forward and backward 0.5-2.0 m/s.
         if mask_straight.any():
             low = torch.full_like(vx, cfg.straight_vx[0])
             high = torch.minimum(torch.full_like(vx, cfg.straight_vx[1]), cap)
@@ -240,9 +240,13 @@ class RedDogVelocityCommand(CommandTerm):
             )
             yaw_rate = torch.where(mask_precision, side * mag, yaw_rate)
 
-        # pure lateral: vx = 0, vy +/- cap, hold heading (yaw-rate input 0)
+        # pure lateral: vx = 0, |vy| in [min, cap], hold heading (yaw-rate input 0).
+        # Sampling away from zero gives the policy a meaningful sideways command
+        # instead of many near-zero samples.
         if mask_lateral.any():
-            vy = torch.where(mask_lateral, (2.0 * torch.rand_like(vy) - 1.0) * lateral_cap, vy)
+            lateral_min = torch.tensor(cfg.lateral_speed_min, dtype=torch.float, device=self.device)[category]
+            mag = lateral_min + torch.rand_like(vy) * (lateral_cap - lateral_min)
+            vy = torch.where(mask_lateral, side * mag, vy)
 
         # high speed: 1.5-2.0 m/s; one third straight, one third small yaw rate,
         # one third 0.1-0.3 rad/s so 2 m/s can be combined with a real turn.
@@ -260,7 +264,7 @@ class RedDogVelocityCommand(CommandTerm):
             no_turn = roll < 1.0 / 3.0
             yaw_rate = torch.where(mask_high & ~no_turn, side * mag, yaw_rate)
 
-        # combined: forward 0.2-2.0 / backward 0.2-1.0 m/s; vy +/- cap (zero at high |vx|);
+        # combined: forward and backward 0.2-2.0 m/s; vy +/- cap (zero at high |vx|);
         # yaw rate +/- [0.1, 0.5]
         if mask_combined.any():
             low = torch.full_like(vx, cfg.combined_vx[0])
@@ -278,21 +282,28 @@ class RedDogVelocityCommand(CommandTerm):
             )
             yaw_rate = torch.where(mask_combined, side * mag, yaw_rate)
 
-        # Stair environments get a stair-specific command: no stop bucket, 50% forward,
-        # 25% lateral, 25% turn.  The forward range reaches 2 m/s so the wheels carry
-        # momentum into the riser instead of creeping against it.
+        # Stair environments get a stair-specific command: no stop bucket,
+        # 40% forward / 20% backward / 20% lateral / 20% turn.  Backward is needed
+        # because deployment and play can reverse onto a flight; without it the policy
+        # never sees a negative vx while the wheels are on steps.
         stair = category == STAIRS
         if stair.any():
             draw = torch.rand(n, device=self.device)
             stair_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_forward_speed)
-            forward = stair & (draw < 0.5)
-            lateral = stair & (draw >= 0.5) & (draw < 0.75)
-            turn = stair & (draw >= 0.75)
+            stair_back_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_backward_speed)
+            stair_side_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_lateral_speed)
+            forward = stair & (draw < 0.40)
+            backward = stair & (draw >= 0.40) & (draw < 0.60)
+            lateral = stair & (draw >= 0.60) & (draw < 0.80)
+            turn = stair & (draw >= 0.80)
             vx = torch.where(forward, stair_speed, vx)
             vy = torch.where(forward, torch.zeros_like(vy), vy)
             yaw_rate = torch.where(forward, torch.zeros_like(yaw_rate), yaw_rate)
+            vx = torch.where(backward, -stair_back_speed, vx)
+            vy = torch.where(backward, torch.zeros_like(vy), vy)
+            yaw_rate = torch.where(backward, torch.zeros_like(yaw_rate), yaw_rate)
             vx = torch.where(lateral, torch.zeros_like(vx), vx)
-            vy = torch.where(lateral, side * 0.15, vy)
+            vy = torch.where(lateral, side * stair_side_speed, vy)
             yaw_rate = torch.where(lateral, torch.zeros_like(yaw_rate), yaw_rate)
             vx = torch.where(turn, torch.full_like(vx, 0.30), vx)
             vy = torch.where(turn, torch.zeros_like(vy), vy)
@@ -352,9 +363,9 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     rel_straight: float = 0.15
     rel_turn: float = 0.20
     rel_precision: float = 0.15
-    rel_lateral: float = 0.10
+    rel_lateral: float = 0.20
     rel_high_speed: float = 0.15
-    rel_combined: float = 0.15
+    rel_combined: float = 0.05
 
     straight_vx: tuple[float, float] = (0.5, 2.0)
     # Yaw-rate input after 0.5 Hz smoothing. It is integrated into the continuous heading
@@ -367,15 +378,19 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     high_speed_turn_yaw_rate: tuple[float, float] = (0.1, 0.3)
     combined_vx: tuple[float, float] = (0.2, 2.0)
     combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
-    backward_speed_limit: float = 1.0
-    # Stair forward commands; the 50% forward bucket samples this range.
+    backward_speed_limit: float = 2.0
+    # Stair-specific commands.  Forward and backward use the same speed range.
     stair_forward_speed: tuple[float, float] = (0.5, 2.0)
+    stair_backward_speed: tuple[float, float] = (0.5, 2.0)
+    stair_lateral_speed: tuple[float, float] = (0.15, 0.20)
     yaw_rate_duration: tuple[float, float] = (1.0, 2.5)
     yaw_rate_cutoff_hz: float = 0.5
 
-    # Lateral speed cap by terrain category (flat, stairs, rough).  Kept below the forward
-    # cap: a wheeled robot has much less lateral authority, especially on steps.
+    # Lateral speed cap by terrain category (flat, stairs, rough).  Kept at the K204
+    # keyboard limit for flat (0.2 raw * 2.0 = 0.4 m/s); the lower bound avoids wasting
+    # the pure-lateral bucket on near-zero commands.
     lateral_speed_cap: tuple[float, float, float] = (0.4, 0.2, 0.3)
+    lateral_speed_min: tuple[float, float, float] = (0.2, 0.12, 0.15)
     # HIMLoco zeroes vy on its high-speed environments once |vx| >= 1.0; apply the same rule
     # to the combined bucket so 2 m/s is not combined with a large lateral command.
     high_speed_vy_cutoff: float = 1.0

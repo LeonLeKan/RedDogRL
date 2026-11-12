@@ -387,11 +387,11 @@ class WheelContactLoss(ManagerTermBase):
 
 
 class StairPitchPosture(ManagerTermBase):
-    """Encourage the body to pitch with the stair slope while moving along the flight.
+    """Encourage the body to pitch with the front/rear wheel height difference.
 
-    A level body makes the front/rear wheels fight the riser.  The target is the slope
-    implied by one riser over the wheelbase, signed by travel direction; lateral/turn
-    commands do not get a pitch target.
+    The target comes from the actual wheel steps, not from the command direction, so it
+    also works when the robot backs onto a flight.  Lateral/turn commands do not get a
+    pitch target.
     """
 
     def __init__(self, cfg: RewTerm, env):
@@ -401,14 +401,23 @@ class StairPitchPosture(ManagerTermBase):
     def __call__(self, env, command_name, sensor_cfg, asset_cfg, std: float = 0.15):
         self.course.update()
         command = env.command_manager.get_command(command_name)
-        along = command[:, 0] * self.course.direction
-        target = torch.atan(self.course.step_height / WHEELBASE) * torch.sign(along)
+        # height_steps is direction-adjusted; multiply back to get physical height.
+        steps = self.course.height_steps * self.course.direction.unsqueeze(1)
+        front = steps[:, :2].mean(dim=1)
+        rear = steps[:, 2:].mean(dim=1)
+        target = torch.clamp(
+            torch.atan((front - rear) * self.course.step_height / WHEELBASE),
+            min=-0.60,
+            max=0.60,
+        )
         pitch = torch.asin(
             torch.clamp(-env.scene[asset_cfg.name].data.projected_gravity_b.torch[:, 0], min=-1.0, max=1.0)
         )
         gate = (
             self.course.is_stair
-            & (torch.abs(along) > 0.2)
+            & (torch.abs(command[:, 0]) > 0.2)
+            & (torch.abs(command[:, 1]) < 0.1)
+            & (torch.abs(command[:, 2]) < 0.1)
             & (self.course.relief > 0.05)
         )
         return torch.exp(-torch.square((pitch - target) / std)) * gate.float()
@@ -427,13 +436,13 @@ def ang_vel_xy_l2(env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
 def terrain_orientation_l2(
     env,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-    stair_pitch_deadband: float = 0.30,
+    stair_pitch_deadband: float = 0.40,
     stair_pitch_scale: float = 0.25,
 ):
     """Keep the body level on flat ground, but let it pitch on stairs.
 
     Roll is still penalized on stairs; only pitch is released inside the deadband so the
-    body can follow a 5-10 cm riser without fighting a -30 leveling term.
+    body can follow a 5-20 cm riser without fighting a -30 leveling term.
     """
     asset: RigidObject = env.scene[asset_cfg.name]
     gravity = asset.data.projected_gravity_b.torch
