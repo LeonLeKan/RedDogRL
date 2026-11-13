@@ -93,5 +93,5 @@
 ## 7. 部署
 
 - ONNX 输入 `[batch, 354]`，输出 `[batch, 16]`；图内含 encoder + actor；target/prototype 不导出。
-- K204 runner 不改；部署前在 MuJoCo 跑站立、0.2 rad/s 斜坡、2 m/s、20 cm 台阶（10 cm 基线）。
+- K204 runner 不改；部署前在 MuJoCo 跑站立、0.2 rad/s 斜坡、2 m/s、20 cm 台阶；10 cm 仅作诊断对照。
 - 必须对齐：16 默认姿态、4 组 kp/kd、16 动作 scale、clip 100、观测顺序/缩放、6 帧 newest-first、q16 四个零、phase 0.5 s、动作每腿 4 维。

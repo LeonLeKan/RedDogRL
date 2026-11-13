@@ -39,7 +39,7 @@ config/
 # P1：平地，2 m/s + 0.2 rad/s
 python train.py --task RedDog-Velocity-Flat-v0
 
-# P2：rough + 台阶 0.05-0.20 m，楼梯用 per-wheel 落脚进度
+# P2：rough + 台阶 0.05-0.20 m，正式目标为 2 m/s 通过 20 cm 台阶
 # 推荐从零训练；W1W_2 的经验是 plane-only 会收敛到四轮贴地局部最优
 python train.py --task RedDog-Velocity-Rough-v0 \
     --run_name stair_course_from_scratch --max_iterations 10000
@@ -118,5 +118,6 @@ target encoder 和 prototype 只在训练时使用。
   vy 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s（K204 键盘上限），组合桶 `vx≥1.0` 时 `vy=0`。
 - 楼梯：40% 前进 0.5–2.0 m/s、20% 后退 0.5–2.0 m/s、20% 横移 ±0.15–0.2、20% 转向 ±0.3 rad/s，不采 stop；
   楼梯上 pitch 可跟台阶俯仰（±0.40 rad 内不罚），另有 `stair_pitch_posture` 引导。
+- 台阶验收：2.0 m/s、20 cm，直楼梯 10 级；10 cm 只作诊断对照。
 - 平地直行：`flat_straight_stance` 约束四轮轮心相对机身的 xy，防前后腿内收、轴距缩短。
 - 执行器 80/2/0.6，76.4/12.57，21.6/79.3；50 Hz，phase 0.5 s。
