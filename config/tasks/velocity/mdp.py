@@ -912,6 +912,14 @@ def terrain_levels_vel(
     if course is not None:
         failed = env.reset_terminated[env_ids] & ~env.reset_time_outs[env_ids]
         stair_levels = course.stair_levels(env_ids, failed)
+        if course.stats is not None:
+            course.stats.record_episodes(
+                env_ids,
+                terrain.terrain_levels[env_ids],
+                failed,
+                env.reset_time_outs[env_ids],
+                stair_levels,
+            )
         levels = torch.where(course.is_stair[env_ids], stair_levels, levels)
     levels = levels.clamp(0, max_level)
     terrain.terrain_levels[env_ids] = levels

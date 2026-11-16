@@ -106,6 +106,8 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
         learn_time = time.time() - start
 
         mean_reward = rollout_reward.mean().item()
+        stair_course = getattr(env, "_reddog_stair_course", None)
+        stair_stats = stair_course.flush_stats() if stair_course is not None else {}
         print(
             f"[{iteration:05d}] reward/step {mean_reward:.4f} | "
             f"value {losses['value_loss']:.4f} | surrogate {losses['surrogate_loss']:.4f} | "
@@ -116,6 +118,19 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
             f"lr {losses['learning_rate']:.2e} | collect {collect_time:.1f}s learn {learn_time:.1f}s"
         )
 
+        if stair_stats.get("Stair/episodes", 0) > 0:
+            print(
+                f"        stair: eps {stair_stats['Stair/episodes']:.0f} | "
+                f"pass {stair_stats['Stair/pass_rate']:.2f} fall {stair_stats['Stair/fall_rate']:.2f} "
+                f"stuck0 {stair_stats['Stair/stuck_zero_rate']:.2f} "
+                f"partial {stair_stats['Stair/stuck_partial_rate']:.2f} | "
+                f"best {stair_stats['Stair/best_mean']:.2f} | "
+                f"level mean {stair_stats.get('Stair/level_mean', 0.0):.2f} "
+                f"max {stair_stats.get('Stair/level_max', 0.0):.0f} "
+                f"({stair_stats.get('Stair/step_height_cm_max', 0.0):.1f} cm) | "
+                f"stalled {stair_stats.get('Stair/stalled_frac', 0.0):.2f}"
+            )
+
         if writer is not None:
             writer.add_scalar("Train/mean_step_reward", mean_reward, iteration)
             for key, value in losses.items():
@@ -125,6 +140,8 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
             term_rewards = env.reward_manager._step_reward.mean(dim=0)
             for term_name, term_value in zip(env.reward_manager.active_terms, term_rewards):
                 writer.add_scalar(f"Step_Reward/{term_name}", term_value.item(), iteration)
+            for key, value in stair_stats.items():
+                writer.add_scalar(key, value, iteration)
             for key, value in log_info.items():
                 if isinstance(value, torch.Tensor) and value.numel() == 1:
                     value = value.item()

@@ -15,6 +15,158 @@ import torch
 from config.red_dog_cfg import STAND_HEIGHT, WHEEL_RADIUS
 
 
+class StairStats:
+    """Observer-only stair statistics, accumulated between two ``flush`` calls.
+
+    Nothing here feeds back into rewards, curriculum or commands.  Episode counters are
+    recorded when a stair env resets (grouped by the terrain row it just played); step
+    counters are accumulated every control step.  ``train.py`` flushes once per PPO
+    iteration, so every number is a per-iteration window, not a running average.
+    """
+
+    EPISODE_KEYS = (
+        "n", "passed", "fell", "timed", "stuck_zero", "stuck_partial", "practiced",
+        "completed", "best_sum", "up", "down",
+    )
+    STEP_KEYS = ("near", "stalled", "airborne", "span", "ratio", "negotiating")
+
+    def __init__(self, course):
+        self.course = course
+        self.rows = int(course.num_rows)
+        device = course.device
+        self.ep = {k: torch.zeros(self.rows, device=device) for k in self.EPISODE_KEYS}
+        self.step_row = {k: torch.zeros(self.rows, device=device) for k in self.STEP_KEYS}
+        self.dir_n = torch.zeros(2, device=device)  # [terrain going up, terrain going down]
+        self.dir_pass = torch.zeros(2, device=device)
+        self.env_steps = torch.zeros((), device=device)
+        self.active_steps = torch.zeros((), device=device)
+        self.contact_loss_sum = torch.zeros((), device=device)
+
+    def record_episodes(self, env_ids, levels, failed, timed_out, new_levels) -> None:
+        course = self.course
+        stair = course.is_stair[env_ids]
+        if not torch.any(stair):
+            return
+        lv = levels[stair].long().clamp(0, self.rows - 1)
+        failed = failed[stair]
+        timed_out = timed_out[stair]
+        best = course.best[env_ids][stair]
+        required = course.required_steps[lv]
+        completed = best >= required
+        practiced = course.requested_distance[env_ids][stair] >= 2.0
+        passed = completed & ~failed
+        new = new_levels[stair].long()
+        up_terrain = (course.direction[env_ids][stair] > 0).long()
+
+        def add(key, value):
+            self.ep[key].index_add_(0, lv, value.float())
+
+        add("n", torch.ones_like(best))
+        add("passed", passed)
+        add("fell", failed)
+        add("timed", timed_out)
+        add("stuck_zero", ~failed & ~completed & (best < 1.0))
+        add("stuck_partial", ~failed & ~completed & (best >= 1.0))
+        add("practiced", practiced)
+        add("completed", completed)
+        add("best_sum", best)
+        add("up", new > lv)
+        add("down", new < lv)
+        self.dir_n.index_add_(0, up_terrain, torch.ones_like(best))
+        self.dir_pass.index_add_(0, up_terrain, passed.float())
+
+    def step(self, levels, stair, active_cmd, near_steps, negotiating, stalled, airborne, span, ratio, contact_loss):
+        rows = self.rows
+        lv = levels.long().clamp(0, rows - 1)
+        self.env_steps += stair.sum()
+        self.active_steps += active_cmd.sum()
+        self.contact_loss_sum += contact_loss[stair].sum()
+
+        def add(key, mask, value):
+            self.step_row[key].index_add_(0, lv[mask], value[mask].float())
+
+        add("near", near_steps, torch.ones_like(span))
+        add("stalled", near_steps & stalled, torch.ones_like(span))
+        add("airborne", negotiating, airborne)
+        add("span", negotiating, span)
+        add("ratio", near_steps, ratio)
+        add("negotiating", negotiating, torch.ones_like(span))
+
+    def flush(self) -> dict[str, float]:
+        course = self.course
+        out: dict[str, float] = {}
+        ep = {k: v.cpu() for k, v in self.ep.items()}
+        sr = {k: v.cpu() for k, v in self.step_row.items()}
+        total = ep["n"].sum().item()
+        out["Stair/episodes"] = total
+        if total > 0:
+            for key, name in (
+                ("passed", "pass_rate"), ("fell", "fall_rate"), ("timed", "timeout_rate"),
+                ("stuck_zero", "stuck_zero_rate"), ("stuck_partial", "stuck_partial_rate"),
+                ("practiced", "practiced_rate"), ("completed", "completed_rate"),
+                ("up", "promote_rate"), ("down", "demote_rate"),
+            ):
+                out[f"Stair/{name}"] = ep[key].sum().item() / total
+            out["Stair/best_mean"] = ep["best_sum"].sum().item() / total
+        for i, label in enumerate(("up", "down")):
+            if self.dir_n[i] > 0:
+                out[f"Stair/pass_rate_{label}_terrain"] = (self.dir_pass[i] / self.dir_n[i]).item()
+
+        for row in range(self.rows):
+            n = ep["n"][row].item()
+            if n <= 0:
+                continue
+            tag = f"{row:02d}"
+            out[f"StairLevel/episodes_L{tag}"] = n
+            out[f"StairLevel/pass_L{tag}"] = ep["passed"][row].item() / n
+            out[f"StairLevel/fall_L{tag}"] = ep["fell"][row].item() / n
+            out[f"StairLevel/stuck_zero_L{tag}"] = ep["stuck_zero"][row].item() / n
+            out[f"StairLevel/stuck_partial_L{tag}"] = ep["stuck_partial"][row].item() / n
+            out[f"StairLevel/best_L{tag}"] = ep["best_sum"][row].item() / n
+            out[f"StairLevel/promote_L{tag}"] = ep["up"][row].item() / n
+            out[f"StairLevel/demote_L{tag}"] = ep["down"][row].item() / n
+            near = sr["near"][row].item()
+            if near > 0:
+                out[f"StairLevel/stalled_L{tag}"] = sr["stalled"][row].item() / near
+                out[f"StairLevel/travel_ratio_L{tag}"] = sr["ratio"][row].item() / near
+            neg = sr["negotiating"][row].item()
+            if neg > 0:
+                out[f"StairLevel/airborne_wheels_L{tag}"] = sr["airborne"][row].item() / neg
+                out[f"StairLevel/wheel_span_cm_L{tag}"] = 100.0 * sr["span"][row].item() / neg
+
+        env_steps = self.env_steps.item()
+        if env_steps > 0:
+            out["Stair/command_active_frac"] = self.active_steps.item() / env_steps
+            out["Stair/contact_loss_mean"] = self.contact_loss_sum.item() / env_steps
+            out["Stair/near_steps_frac"] = sr["near"].sum().item() / env_steps
+            near_all = sr["near"].sum().item()
+            if near_all > 0:
+                out["Stair/stalled_frac"] = sr["stalled"].sum().item() / near_all
+                out["Stair/travel_ratio"] = sr["ratio"].sum().item() / near_all
+            neg_all = sr["negotiating"].sum().item()
+            if neg_all > 0:
+                out["Stair/airborne_wheels_edge"] = sr["airborne"].sum().item() / neg_all
+                out["Stair/wheel_span_cm_edge"] = 100.0 * sr["span"].sum().item() / neg_all
+
+        # Snapshot of where the stair envs are right now.
+        stair = course.is_stair
+        if torch.any(stair):
+            levels = course.env.scene.terrain.terrain_levels[stair].long().clamp(0, self.rows - 1)
+            counts = torch.bincount(levels, minlength=self.rows).float().cpu()
+            frac = counts / counts.sum()
+            out["Stair/level_mean"] = levels.float().mean().item()
+            out["Stair/level_max"] = levels.max().item()
+            out["Stair/step_height_cm_mean"] = 100.0 * course.step_height[stair].mean().item()
+            out["Stair/step_height_cm_max"] = 100.0 * course.step_height[stair].max().item()
+            for row in range(self.rows):
+                out[f"StairLevel/env_frac_L{row:02d}"] = frac[row].item()
+
+        for value in (*self.ep.values(), *self.step_row.values(), self.dir_n, self.dir_pass,
+                      self.env_steps, self.active_steps, self.contact_loss_sum):
+            value.zero_()
+        return out
+
+
 class StairCourse:
     """Stateful stair progress for every environment on a stair tile."""
 
@@ -25,6 +177,7 @@ class StairCourse:
         self.sensor_cfg = sensor_cfg
         self.asset_cfg = asset_cfg
         self.enabled = False
+        self.stats = None
         self._last_step = -1
 
         # State is allocated even for the flat task so reward terms can stay registered.
@@ -85,6 +238,7 @@ class StairCourse:
         if direction is not None:
             self.direction = direction.float()
         self._refresh_step_height()
+        self.stats = StairStats(self)
 
     def _refresh_step_height(self) -> None:
         levels = self.env.scene.terrain.terrain_levels.float()
@@ -207,6 +361,24 @@ class StairCourse:
         upright = (-gravity[:, 2]).clamp(0.0, 0.7) / 0.7
         factor = torch.where(airborne == 1.0, 1.0 - 0.5 * self.relief, torch.ones_like(airborne))
         self.contact_loss = airborne * moving.float() * upright * factor * self.is_stair.float()
+
+        # Observer-only statistics; nothing below feeds back into the reward terms.
+        near_steps = self.is_stair & (speed > 0.1) & (self.body_radius > self.platform_half - 0.5)
+        self.stats.step(
+            levels=env.scene.terrain.terrain_levels,
+            stair=self.is_stair,
+            active_cmd=self.is_stair & (speed > 0.1),
+            near_steps=near_steps,
+            negotiating=negotiating,
+            stalled=travel < 0.25 * speed,
+            airborne=(~contact).sum(1).float(),
+            span=span,
+            ratio=(travel / speed.clamp(min=0.1)).clamp(-1.0, 2.0),
+            contact_loss=self.contact_loss,
+        )
+
+    def flush_stats(self) -> dict[str, float]:
+        return self.stats.flush() if self.stats is not None else {}
 
     def stall_penalty(self) -> torch.Tensor:
         if not self.enabled:
