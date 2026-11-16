@@ -126,7 +126,15 @@ WHEEL_ARMATURE = 0.00243216
 # The design text also calls this "0-20 ms", but IsaacLab counts delay in physics steps, so
 # max_delay=1 is 0-5 ms.  The literal config is used because a larger delay makes the
 # zero-initialized delay buffer kick the legs at every episode reset.
-MIN_DELAY, MAX_DELAY = 0, 1
+# IsaacLab delay unit is one physics step (5 ms): 0-3 steps = 0-15 ms.  The deployed chain has the
+# 200 Hz observation snapshot, ONNX inference and EtherCAT before a command reaches the drive.
+MIN_DELAY, MAX_DELAY = 0, 3
+
+# Uniform +-scale noise added to the policy's measured channels (raw units, before the observation
+# scales).  Real IMU / encoder velocities are noisy and MuJoCo is not; a policy trained on clean
+# observations amplifies that noise into joint-target jitter.  Command, phase and last_action are
+# not measurements and stay clean.  Values follow the common legged-gym noise level 1.
+OBS_NOISE = {"omega": 0.2, "gravity": 0.05, "joint_pos": 0.01, "joint_vel": 1.5}
 
 RED_DOG_CFG = ArticulationCfg(
     prim_path="{ENV_REGEX_NS}/Robot",

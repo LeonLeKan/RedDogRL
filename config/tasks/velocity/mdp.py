@@ -135,6 +135,10 @@ class K204Action(ActionTerm):
         # K204 OnEnter: last_action is zeroed and the default pose is commanded on the first step.
         self._raw_actions[env_ids] = 0.0
         self._processed_actions[env_ids] = self._offset[env_ids]
+        # Write the default pose into the PD target right away.  The actuator delay replays the
+        # oldest command since reset while its buffer fills; without this that command is the
+        # articulation's zero target (straight legs), which lifts the body after every reset.
+        self.apply_actions()
 
 
 @configclass
@@ -169,8 +173,15 @@ def k204_obs(
     env,
     action_name: str = "k204",
     command_name: str = "base_velocity",
+    noise: dict | None = None,
 ) -> torch.Tensor:
-    """The 59-D K204 frame, repeated/rolled into a newest-first 354-D history."""
+    """The 59-D K204 frame, repeated/rolled into a newest-first 354-D history.
+
+    ``noise`` holds uniform +-scale noise for the measured channels (``omega``, ``gravity``,
+    ``joint_pos``, ``joint_vel``, raw units).  It is applied here, before the frame enters the
+    history, because the deployed history also stores noisy measurements; ObsGroup corruption
+    would only perturb the already-stacked tensor.
+    """
     cache = _k204_cache(env)
     asset: Articulation = env.scene["robot"]
 
@@ -179,13 +190,23 @@ def k204_obs(
     )
     phase = ((env.episode_length_buf.float() * env.step_dt) % PHASE_CYCLE_TIME) / PHASE_CYCLE_TIME
     phase_obs = torch.cat([torch.sin(2 * math.pi * phase).unsqueeze(1), torch.cos(2 * math.pi * phase).unsqueeze(1)], dim=1)
-    omega = asset.data.root_ang_vel_b.torch * OMEGA_SCALE
+    omega = asset.data.root_ang_vel_b.torch
     gravity = asset.data.projected_gravity_b.torch
 
     joint_ids = cache["joint_ids"]
     joint_pos = asset.data.joint_pos.torch[:, joint_ids] - asset.data.default_joint_pos.torch[:, joint_ids]
+    joint_vel = asset.data.joint_vel.torch[:, joint_ids]
+    if noise:
+        def jitter(value, scale):
+            return value + (torch.rand_like(value) * 2.0 - 1.0) * scale
+
+        omega = jitter(omega, noise["omega"])
+        gravity = jitter(gravity, noise["gravity"])
+        joint_pos = jitter(joint_pos, noise["joint_pos"])
+        joint_vel = jitter(joint_vel, noise["joint_vel"])
+    omega = omega * OMEGA_SCALE
     joint_pos[:, cache["wheel_cols"]] = 0.0
-    joint_vel = asset.data.joint_vel.torch[:, joint_ids] * DOF_VEL_SCALE
+    joint_vel = joint_vel * DOF_VEL_SCALE
     last_action = env.action_manager.get_term(action_name).raw_actions
 
     frame = torch.cat([command, phase_obs, omega, gravity, joint_pos, joint_vel, last_action], dim=1)

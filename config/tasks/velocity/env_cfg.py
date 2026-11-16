@@ -43,6 +43,7 @@ from config.red_dog_cfg import (
     KNEE_JOINT_NAMES,
     LEG_BODY_NAMES,
     LEG_JOINT_NAMES,
+    OBS_NOISE,
     RED_DOG_CFG,
     STAND_HEIGHT,
     WHEEL_BODY_NAMES,
@@ -185,7 +186,10 @@ class ObservationsCfg:
     class PolicyCfg(ObsGroup):
         """The 354-D K204 history; the newest 59-D frame is at the head."""
 
-        k204 = ObsTerm(func=mdp.k204_obs, params={"action_name": "k204", "command_name": "base_velocity"})
+        k204 = ObsTerm(
+            func=mdp.k204_obs,
+            params={"action_name": "k204", "command_name": "base_velocity", "noise": OBS_NOISE},
+        )
 
         def __post_init__(self):
             self.enable_corruption = False

@@ -14,7 +14,7 @@
 | 项 | 文档 | 代码选择 | 原因 |
 | --- | --- | --- | --- |
 | 横向速度 `vy` | §4.3 现在定义：纯横移 20%，组合桶同时给 vx+vy | 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s，纯横移下限 flat 0.2 / stairs 0.12 / rough 0.15；组合桶 `\|vx\|≥1.0` 时 `vy=0` | 5600 轮没有学会横移，原纯横移只有 10% 且均匀采到接近零；现在提高占比和下限，但不超过 K204 键盘 0.2×2.0=0.4 m/s |
-| 动作延迟 | §2.3/§4.6 写 `max_delay=1`，同时写“0–20 ms” | `DelayedPDActuatorCfg(min_delay=0, max_delay=1)` | IsaacLab 的 delay 单位是物理步（0.005 s），`max_delay=1` 实为 0–5 ms。选字面配置，是因为 delay buffer 初值为 0，若 `max_delay=4` 每次 reset 会让腿先向零位伸一下（实测基座抬高约 7 cm 后回落）；0–5 ms 的瞬态只有约 5 mm |
+| 动作延迟 | §2.3/§4.6 写 `max_delay=1`，同时写“0–20 ms” | `DelayedPDActuatorCfg(min_delay=0, max_delay=3)`，即 0–15 ms | IsaacLab 的 delay 单位是物理步（0.005 s）。实机链路（200 Hz 观测快照、ONNX 推理、EtherCAT）延迟不止 5 ms，`max_delay=1` 太小。此前不敢加大，是因为延迟组件在缓冲区未填满时回放 reset 后最早的一条指令，而那条是关节零位目标（腿伸直），`max_delay=4` 时每次 reset 机身会抬高约 8 cm。现在 `K204Action.reset` 里立即把默认姿态写进 PD 目标（`apply_actions()`），实测 `max_delay=3/4` 的 reset 后高度曲线与无延迟逐点一致 |
 | critic 的 53 维 | §3.2 只给总数 243 = 53 + 3 + 187 | `[ang_vel 3, gravity 3, command 3, 12 腿 q, 16 dq, 16 last_action]` = 53，再接真实 `base_lin_vel 3` 和 `height_scan 187` | 轮子绝对角度恒为 0，M20 的 16 维 q 里 4 个轮位置没有信息；用 12 维腿 q 保持 53 的总数，且速度在 `[53:56]` 供 HIM 目标使用 |
 | 楼梯落脚进度 | W1W_2 的 `supported_stair_progress` / `stair_stall` | 新增 `stair_course.py`：按轮子维护 `wheel_best`，只有落到更高一级台阶才给增量；整机 `best` 用于课程升级；`stair_stall` 惩罚顶着台阶不前进 | 不奖励单纯抬腿/悬空；单轮奖励和整机升级分开，避免碰一下高处就升级 |
 | 初始根位姿 | §4.1 只给“出生高度 0.4755 + 2–5 mm” | x/y ±0.2 m，z +2–5 mm，roll/pitch ±0.3 rad，yaw ±π，速度 x/y ±0.2、roll/pitch ±0.05 | 台阶中心平台实际 1.0 m 宽（±0.5 m；`platform_width=1.5` 只决定级数），轮心相对 root 最远约 0.30 m；±0.5 m 在 9 级台阶会把轮子放到第一级台阶内部（实测右前轮卡死并导致长期抬轮），±0.2 m 留出轮宽余量；roll/pitch 取 M20 的值 |
@@ -33,7 +33,7 @@
 | `base_height` 的台阶处理 | §4.4 “台阶上地形相对/关闭” | 始终使用 3×3 小 scanner 的地形相对高度，deadband 0.04 | 地形相对比按任务切换更连续；deadband 保证 3 cm 左右的 PD 静差不受罚 |
 | 终止去抖 | §4.5 “加 0.05–0.1 s 去抖” | bad_orientation 0.05 s，low_height 0.1 s，base_contact 直接用 contact sensor 的 `current_contact_time > 0.15 s` | contact sensor 已经维护连续接触时间，不需要再加一层缓冲 |
 | terminal target | §3.2 “reset 时不能拿新 episode 的帧” | 打开 `compute_final_obs=True`，训练循环在 `(terminated \| time_outs).any()` 时用 `extras["final_obs"]` 作为 `o_{t+1}` | IsaacLab 3.0 的 same-step autoreset 会在返回前 reset；`final_obs` 是 `_reset_idx` 之前的末状态。非终止 env 的 final_obs 与返回 obs 在 target 用到的维度上相同 |
-| 观测噪声 | 文档没有写 | 不加噪声 | K204 runner 不加噪声；先保持部署一致 |
+| 观测噪声 | 文档没有写 | 策略观测里的角速度、重力、关节位置、关节速度加均匀噪声 `OBS_NOISE = ±(0.2 rad/s, 0.05, 0.01 rad, 1.5 rad/s)`（原始单位，缩放之前）；指令、相位、`last_action` 不加；critic 不加 | 训练无噪声时，策略对传感器噪声极敏感：离线对比中 v3 的输出抖动约为参考策略 Oct26 的 8–10 倍，且 MuJoCo 无噪声无延迟，这正是实机颤抖而仿真正常的原因。噪声在 `k204_obs` 内、入历史之前加，因为实机的历史帧里存的就是带噪声的测量；数值取 legged-gym 常用量级，待实测站立数据后再校准 |
 | 恢复训练 | 文档没有写 | 只恢复 actor/critic/优化器和 iteration；不恢复地形等级/gait_level | 保持实现简单；续训时地形从 `max_init_terrain_level=0–2` 重新开始，已在 README 说明 |
 
 ---

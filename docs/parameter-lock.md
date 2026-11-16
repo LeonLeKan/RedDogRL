@@ -22,7 +22,7 @@
 | 腿 | 80 | 2 | 76.4 | 12.57 | 0 |
 | 轮 | 0 | 0.6 | 21.6 | 79.3 | 0.00243216 |
 
-- 训练侧 `DelayedPDActuatorCfg`：`min_delay=0, max_delay=1`；K204 runner 无 delay。
+- 训练侧 `DelayedPDActuatorCfg`：`min_delay=0, max_delay=3`（物理步，0–15 ms）；K204 runner 无显式 delay。策略观测带均匀噪声 `OBS_NOISE`（见 `config/red_dog_cfg.py`）。
 - 控制 0.02 s（50 Hz）；仿真 dt 0.005，decimation 4。
 
 ## 3. 动作（16 维）

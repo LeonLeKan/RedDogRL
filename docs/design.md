@@ -126,7 +126,7 @@
 | 腿 | 80 | 2 | 76.4 | 12.57 | 0 |
 | 轮 | 0 | 0.6 | 21.6 | 79.3 | 0.00243216 |
 
-- 训练侧用 `DelayedPDActuatorCfg`，`min_delay=0, max_delay=1`（0–20 ms）；K204 runner 无显式 delay，这是 M20 补的鲁棒性项。
+- 训练侧用 `DelayedPDActuatorCfg`，`min_delay=0, max_delay=3`（物理步 5 ms，即 0–15 ms）；K204 runner 无显式 delay，这是 M20 补的鲁棒性项。策略观测的测量通道（角速度、重力、关节位置、关节速度）加均匀噪声，见 `config/red_dog_cfg.py::OBS_NOISE`。
 - `friction=0`；`soft_joint_pos_limit_factor=0.9`。
 - 控制周期 **0.02 s（50 Hz）**；仿真 `dt=0.005`，decimation 4；episode 20 s。
 

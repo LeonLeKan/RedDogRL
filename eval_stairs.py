@@ -46,6 +46,8 @@ parser.add_argument("--heights", type=float, nargs="+", default=[10.0, 12.5, 15.
 parser.add_argument("--vx", type=float, nargs="+", default=[0.5, 1.0],
                     help="Fixed vx commands [m/s]; negative drives backwards.")
 parser.add_argument("--goal_steps", type=int, default=8, help="Risers the base must cross to count as success.")
+parser.add_argument("--obs_noise", action="store_true",
+                    help="Keep the training observation noise (default off, so results stay comparable with clean runs).")
 parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
 parser.add_argument("--out", type=str, default=None, help="Write all results to this JSON file.")
 args_cli = parser.parse_args()
@@ -204,6 +206,8 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
     # Straight spawn so the heading target (0) matches the climbing direction.
     env_cfg.events.reset_base.params["pose_range"]["yaw"] = (0.0, 0.0)
     env_cfg.curriculum.terrain_levels = None
+    if not args_cli.obs_noise:
+        env_cfg.observations.policy.k204.params["noise"] = None
     if not args_cli.disturb:
         env_cfg.events.push_robot = None
         env_cfg.events.apply_external_force = None
