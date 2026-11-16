@@ -226,7 +226,11 @@ class StairCourse:
         platform = int(round(float(stairs.platform_width) / self.horizontal_scale))
         self.step_width = width * self.horizontal_scale
         self.risers = (pixels - platform) // (2 * width) + 1
-        self.platform_half = 0.5 * platform * self.horizontal_scale
+        # IsaacLab's mesh stairs size the centre platform from the step count, not from
+        # ``platform_width`` (which only decides how many steps fit): it is whatever is left
+        # of the tile after ``risers`` treads on each side. For this tile that is 1.0 m, not 1.5 m.
+        terrain_extent = float(generator.size[0]) - 2.0 * float(stairs.border_width)
+        self.platform_half = 0.5 * (terrain_extent - 2.0 * self.risers * self.step_width)
         self.required_steps = torch.tensor(
             env.cfg.stair_required_steps, dtype=torch.float, device=self.device
         )
@@ -241,11 +245,19 @@ class StairCourse:
         self.stats = StairStats(self)
 
     def _refresh_step_height(self) -> None:
+        # Nominal height for envs that are not on a stair tile (keeps the divisions finite).
         levels = self.env.scene.terrain.terrain_levels.float()
         height = self.min_step_height + levels / max(self.num_rows - 1, 1) * (
             self.max_step_height - self.min_step_height
         )
-        self.step_height = torch.round(height / self.vertical_scale) * self.vertical_scale
+        nominal = torch.round(height / self.vertical_scale) * self.vertical_scale
+        # The generator draws every tile's difficulty as ``(row + eta) / num_rows`` with a random
+        # ``eta``, so the real riser height differs per tile (several cm over ten steps) and is not
+        # a function of the row alone. The tile origin sits on the centre platform, which is
+        # ``(risers + 1)`` steps below (inverted pyramid) or above (pyramid) the outer ring.
+        origin_z = self.env.scene.terrain.env_origins[:, 2]
+        actual = origin_z.abs() / (self.risers + 1.0)
+        self.step_height = torch.where(self.is_stair & (actual > 1.0e-3), actual, nominal)
 
     def reset(self, env_ids=None) -> None:
         ids = slice(None) if env_ids is None else env_ids
@@ -278,13 +290,13 @@ class StairCourse:
         self._last_step = step
 
         env = self.env
-        self._refresh_step_height()
         category = getattr(env, "reddog_terrain_category", None)
         if category is not None:
             self.is_stair = category == 1
         direction = getattr(env, "reddog_terrain_direction", None)
         if direction is not None:
             self.direction = direction.float()
+        self._refresh_step_height()
         robot = env.scene[self.asset_cfg.name]
         sensor = env.scene.sensors[self.sensor_cfg.name]
         command = env.command_manager.get_command("base_velocity")

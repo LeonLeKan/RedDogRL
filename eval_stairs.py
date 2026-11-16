@@ -42,7 +42,7 @@ add_launcher_args(parser)
 parser.add_argument("--checkpoints", nargs="+", required=True, help="Checkpoint files or run directories.")
 parser.add_argument("--terrain", choices=("stairs_up", "stairs_down"), default="stairs_up")
 parser.add_argument("--heights", type=float, nargs="+", default=[10.0, 12.5, 15.0, 17.5, 20.0, 22.5, 25.0],
-                    help="Step heights to test [cm]; snapped to the nearest terrain row.")
+                    help="Step heights to test [cm]; snapped to the row whose real riser height is closest.")
 parser.add_argument("--vx", type=float, nargs="+", default=[0.5, 1.0],
                     help="Fixed vx commands [m/s]; negative drives backwards.")
 parser.add_argument("--goal_steps", type=int, default=8, help="Risers the base must cross to count as success.")
@@ -61,16 +61,19 @@ def stair_geometry(generator):
     width = int(round(float(stairs.step_width) / scale))
     platform = int(round(float(stairs.platform_width) / scale))
     risers = (pixels - platform) // (2 * width) + 1
-    return risers, 0.5 * platform * scale, width * scale
+    # The mesh centre platform is what is left after ``risers`` treads per side, not ``platform_width``.
+    return risers, 0.5 * (pixels - 2 * risers * width) * scale, width * scale
 
 
-def level_for_height(generator, height_m: float):
-    """Terrain row whose step height is closest to ``height_m`` and that height."""
-    low, high = generator.sub_terrains["stairs_up"].step_height_range
-    rows = generator.num_rows
-    level = int(round((height_m - low) / (high - low) * (rows - 1)))
-    level = max(0, min(rows - 1, level))
-    return level, low + level / max(rows - 1, 1) * (high - low)
+def level_for_height(terrain, column: int, risers: int, height_m: float):
+    """Row of ``column`` whose real riser height is closest to ``height_m``, and that height.
+
+    Every tile draws its own random difficulty offset, so the real height is read back from the
+    tile origin (platform surface is ``risers + 1`` steps from the outer ring), not interpolated.
+    """
+    heights = terrain.terrain_origins[:, column, 2].abs() / (risers + 1.0)
+    level = int((heights - height_m).abs().argmin())
+    return level, float(heights[level])
 
 
 def terrain_column(terrain, name: str) -> int:
@@ -225,7 +228,7 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
         print(f"\n=== {checkpoint} (iteration {iteration}) ===")
         print(f"{'height[cm]':>10} {'vx':>6} | {'success':>8} {'fall':>6} {'steps':>6} {'t_goal[s]':>9}")
         for height_cm in args_cli.heights:
-            level, height = level_for_height(generator, height_cm / 100.0)
+            level, height = level_for_height(terrain, column, geometry[0], height_cm / 100.0)
             for vx in args_cli.vx:
                 stats = summarize(*run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal)[:3], goal)
                 row = {"checkpoint": checkpoint, "iteration": iteration, "terrain": args_cli.terrain,
