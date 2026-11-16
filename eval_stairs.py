@@ -1,0 +1,255 @@
+# Copyright (c) 2026, redDog RL contributors.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Fixed stair benchmark for HIM-59 checkpoints.
+
+Every env is placed on the same stair tile (one height, one command), runs one full
+episode with the deterministic policy, and is scored with a geometric criterion that does
+not depend on the reward/curriculum code: how many risers the base centre has crossed.
+That makes results comparable across checkpoints trained with different reward terms,
+curricula or terrain row counts.
+
+Examples::
+
+    python eval_stairs.py --checkpoints logs/him_ppo/red_dog_him_rough/<runA>/model_6800.pt \
+        logs/him_ppo/red_dog_him_rough/<runB>/model_900.pt
+    python eval_stairs.py --checkpoints <ckpt> --heights 15 17.5 20 --vx 0.5 1.0 -0.5
+    python eval_stairs.py --checkpoints <ckpt> --terrain stairs_down --out result.json
+
+Per (checkpoint, height, vx) it prints the success rate (base reached ``--goal_steps``
+risers before the episode ended), the fall rate (non-timeout termination), the mean
+riser index reached and the mean time to reach the goal.  Push and external-force
+disturbances are disabled by default (``--disturb`` re-enables them); friction, mass and
+initial-pose randomisation stay on so the numbers reflect the training distribution.
+"""
+
+import argparse
+import json
+import os
+import sys
+
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from isaaclab.app import add_launcher_args, launch_simulation
+
+import red_dog_utils as utils
+
+parser = argparse.ArgumentParser(description="Fixed stair benchmark for redDog checkpoints.")
+utils.add_args(parser)
+add_launcher_args(parser)
+parser.add_argument("--checkpoints", nargs="+", required=True, help="Checkpoint files or run directories.")
+parser.add_argument("--terrain", choices=("stairs_up", "stairs_down"), default="stairs_up")
+parser.add_argument("--heights", type=float, nargs="+", default=[10.0, 12.5, 15.0, 17.5, 20.0, 22.5, 25.0],
+                    help="Step heights to test [cm]; snapped to the nearest terrain row.")
+parser.add_argument("--vx", type=float, nargs="+", default=[0.5, 1.0],
+                    help="Fixed vx commands [m/s]; negative drives backwards.")
+parser.add_argument("--goal_steps", type=int, default=8, help="Risers the base must cross to count as success.")
+parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
+parser.add_argument("--out", type=str, default=None, help="Write all results to this JSON file.")
+args_cli = parser.parse_args()
+if args_cli.num_envs is None:
+    args_cli.num_envs = 128
+
+
+def stair_geometry(generator):
+    """Riser count, platform half width and tread width, matching IsaacLab's stair mesh."""
+    stairs = generator.sub_terrains["stairs_up"]
+    scale = float(generator.horizontal_scale)
+    pixels = int(round(float(generator.size[0]) / scale)) - 2 * int(round(float(stairs.border_width) / scale))
+    width = int(round(float(stairs.step_width) / scale))
+    platform = int(round(float(stairs.platform_width) / scale))
+    risers = (pixels - platform) // (2 * width) + 1
+    return risers, 0.5 * platform * scale, width * scale
+
+
+def level_for_height(generator, height_m: float):
+    """Terrain row whose step height is closest to ``height_m`` and that height."""
+    low, high = generator.sub_terrains["stairs_up"].step_height_range
+    rows = generator.num_rows
+    level = int(round((height_m - low) / (high - low) * (rows - 1)))
+    level = max(0, min(rows - 1, level))
+    return level, low + level / max(rows - 1, 1) * (high - low)
+
+
+def terrain_column(terrain, name: str) -> int:
+    """First terrain column of the named sub-terrain (same mapping as play.py)."""
+    generator = terrain.cfg.terrain_generator
+    names = list(generator.sub_terrains)
+    total = sum(generator.sub_terrains[n].proportion for n in names)
+    running = 0.0
+    bounds = []
+    for n in names:
+        running += generator.sub_terrains[n].proportion / total
+        bounds.append(running)
+    for column in range(generator.num_cols):
+        position = column / generator.num_cols + 1e-3
+        if names[next(i for i, b in enumerate(bounds) if position < b)] == name:
+            return column
+    raise ValueError(f"terrain {name} not found")
+
+
+def load_actor(train_cfg, checkpoint: str, device):
+    import torch
+
+    from him import HimActor
+
+    actor = HimActor(
+        history_length=train_cfg.history_length,
+        frame_dim=train_cfg.frame_dim,
+        latent_dim=train_cfg.latent_dim,
+        encoder_hidden_dims=train_cfg.encoder_hidden_dims,
+        target_hidden_dims=train_cfg.target_hidden_dims,
+        actor_hidden_dims=train_cfg.actor_hidden_dims,
+        activation=train_cfg.activation,
+        num_prototype=train_cfg.num_prototype,
+    )
+    state = torch.load(checkpoint, map_location=device, weights_only=False)
+    actor.load_state_dict(state["actor"])
+    return actor.to(device).eval(), state.get("iteration", "?")
+
+
+def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps):
+    """One full first episode on every env; returns per-env tensors."""
+    import torch
+
+    terrain = env.scene.terrain
+    risers, platform_half, step_width = geometry
+    n = env.num_envs
+
+    category = 1
+    direction = 1.0 if terrain_name == "stairs_up" else -1.0
+    terrain.terrain_levels[:] = level
+    terrain.terrain_types[:] = column
+    terrain.env_origins[:] = terrain.terrain_origins[level, column]
+    env.reddog_terrain_category[:] = category
+    env.reddog_terrain_direction[:] = direction
+    command_term = env.command_manager.get_term("base_velocity")
+    command_term.terrain_category[:] = category
+    command_term.terrain_direction[:] = direction
+
+    command = env.command_manager.get_command("base_velocity")
+    command_term.heading_target[:] = 0.0
+    command_term.yaw_rate_cmd[:] = 0.0
+    command_term.yaw_rate_timer[:] = 0.0
+    command_term.filtered_yaw_rate[:] = 0.0
+    command_term.is_standing_env[:] = False
+    command[:, 0] = vx
+    command[:, 1] = 0.0
+
+    env.reset()
+    # Reset computed the first observation before our command was applied; rebuild it.
+    command_term.heading_target[:] = command_term.heading_unwrapped
+    command_term._update_command()
+    command[:, 0] = vx
+    command[:, 1] = 0.0
+    obs = env.observation_manager.compute(update_history=True)
+
+    robot = env.scene["robot"]
+    origin = terrain.env_origins.clone()
+    alive = torch.ones(n, dtype=torch.bool, device=env.device)
+    fell = torch.zeros(n, dtype=torch.bool, device=env.device)
+    best = torch.zeros(n, device=env.device)
+    reach_time = torch.full((n,), float("nan"), device=env.device)
+    z_gain = torch.zeros(n, device=env.device)
+    start_z = robot.data.root_pos_w.torch[:, 2].clone()
+
+    max_steps = int(env.max_episode_length) + 2
+    for step in range(max_steps):
+        with torch.no_grad():
+            actions = actor.act_deterministic(obs["policy"].to(env.device))
+        obs, _, terminated, time_outs, _ = env.step(actions)
+
+        # Score the pre-reset state of envs that are still on their first episode.
+        pos = robot.data.root_pos_w.torch
+        radius = (pos[:, :2] - origin[:, :2]).abs().amax(dim=1)
+        index = torch.where(
+            radius < platform_half,
+            torch.zeros_like(radius),
+            torch.floor((radius - platform_half) / step_width) + 1.0,
+        ).clamp(max=risers)
+        done = terminated | time_outs
+        scored = alive & ~done  # a done env has already been reset to the start pose
+        best = torch.where(scored, torch.maximum(best, index), best)
+        z_gain = torch.where(scored, torch.maximum(z_gain, (pos[:, 2] - start_z).abs()), z_gain)
+        newly = scored & (best >= goal_steps) & torch.isnan(reach_time)
+        reach_time[newly] = (step + 1) * env.step_dt
+        fell |= alive & terminated & ~time_outs
+        alive &= ~done
+        if not alive.any():
+            break
+    return best, fell, reach_time, z_gain
+
+
+def summarize(best, fell, reach_time, goal_steps):
+    import torch
+
+    success = best >= goal_steps
+    times = reach_time[~torch.isnan(reach_time)]
+    return {
+        "success": success.float().mean().item(),
+        "fall": fell.float().mean().item(),
+        "mean_steps": best.mean().item(),
+        "mean_time_to_goal": times.mean().item() if times.numel() else float("nan"),
+    }
+
+
+def main(task_name: str, env_cfg, train_cfg) -> None:
+    import gymnasium as gym
+
+    # Straight spawn so the heading target (0) matches the climbing direction.
+    env_cfg.events.reset_base.params["pose_range"]["yaw"] = (0.0, 0.0)
+    env_cfg.curriculum.terrain_levels = None
+    if not args_cli.disturb:
+        env_cfg.events.push_robot = None
+        env_cfg.events.apply_external_force = None
+
+    env = gym.make(task_name, cfg=env_cfg).unwrapped
+    command_term = env.command_manager.get_term("base_velocity")
+    # Keep our fixed command across resets instead of sampling a new one.
+    command_term._resample_command = lambda env_ids: None
+
+    terrain = env.scene.terrain
+    generator = terrain.cfg.terrain_generator
+    geometry = stair_geometry(generator)
+    column = terrain_column(terrain, args_cli.terrain)
+    goal = min(args_cli.goal_steps, geometry[0])
+    print(f"[INFO] {geometry[0]} risers, platform half {geometry[1]:.2f} m, tread {geometry[2]:.2f} m; "
+          f"goal = {goal} risers; terrain {args_cli.terrain}; {env.num_envs} envs per trial")
+
+    results = []
+    for path in args_cli.checkpoints:
+        checkpoint = utils.resolve_checkpoint(path, train_cfg.experiment_name)
+        actor, iteration = load_actor(train_cfg, checkpoint, env.device)
+        print(f"\n=== {checkpoint} (iteration {iteration}) ===")
+        print(f"{'height[cm]':>10} {'vx':>6} | {'success':>8} {'fall':>6} {'steps':>6} {'t_goal[s]':>9}")
+        for height_cm in args_cli.heights:
+            level, height = level_for_height(generator, height_cm / 100.0)
+            for vx in args_cli.vx:
+                stats = summarize(*run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal)[:3], goal)
+                row = {"checkpoint": checkpoint, "iteration": iteration, "terrain": args_cli.terrain,
+                       "level": level, "height_cm": round(height * 100.0, 2), "vx": vx, **stats}
+                results.append(row)
+                print(f"{row['height_cm']:>10.1f} {vx:>+6.2f} | {stats['success']:>8.2%} {stats['fall']:>6.1%} "
+                      f"{stats['mean_steps']:>6.2f} {stats['mean_time_to_goal']:>9.2f}")
+
+    print("\n=== summary: mean success per checkpoint (all heights x vx) ===")
+    for path in dict.fromkeys(r["checkpoint"] for r in results):
+        rows = [r for r in results if r["checkpoint"] == path]
+        print(f"{sum(r['success'] for r in rows) / len(rows):>8.2%}  {path}")
+    if args_cli.out:
+        with open(args_cli.out, "w") as handle:
+            json.dump(results, handle, indent=2)
+        print(f"[INFO] wrote {args_cli.out}")
+    env.close()
+
+
+if __name__ == "__main__":
+    args_cli.require_kit = True
+    with launch_simulation(None, args_cli):
+        import config.tasks  # noqa: F401
+
+        env_cfg, train_cfg = utils.load_cfgs(args_cli.task)
+        utils.apply_cli(env_cfg, train_cfg, args_cli)
+        main(args_cli.task, env_cfg, train_cfg)
