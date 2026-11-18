@@ -178,6 +178,7 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
     from config.red_dog_cfg import WHEEL_RADIUS
 
     causes = {}
+    course_best = torch.zeros(n, device=env.device)
     max_steps = int(env.max_episode_length) + 2
     for step in range(max_steps):
         with torch.no_grad():
@@ -197,6 +198,7 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
         scored = alive & ~done  # a done env has already been reset to the start pose
         best = torch.where(scored, torch.maximum(best, index), best)
         z_gain = torch.where(scored, torch.maximum(z_gain, (pos[:, 2] - start_z).abs()), z_gain)
+        course_best = torch.where(scored, torch.maximum(course_best, course.best), course_best)
         vx_now = torch.full((n,), float(vx), device=env.device)
         if reverse_at is not None:
             flip = scored & (best >= reverse_at) & torch.isnan(flip_time)
@@ -241,7 +243,7 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
             break
     return {"best": best, "fell": fell, "reach_time": reach_time, "flip_time": flip_time, "back_time": back_time,
             "top_time": top_time, "home_time": home_time, "turn_t0": turn_t0, "stamp": stamp,
-            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes}
+            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best}
 
 
 def _mean(values):
@@ -273,6 +275,7 @@ def summarize(r, goal_steps):
         "move_delay": _mean(r["move_delay"]),
         "dist5": _mean(r["dist5"]),
         "causes": r["causes"],
+        "course_best": r["course_best"].mean().item(),
     }
 
 
@@ -317,7 +320,7 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
                        "level": level, "height_cm": round(height * 100.0, 2), "vx": vx, **stats}
                 results.append(row)
                 print(f"{row['height_cm']:>10.1f} {vx:>+6.2f} | {stats['success']:>8.2%} {stats['fall']:>6.1%} "
-                      f"{stats['mean_steps']:>6.2f} {stats['mean_time_to_goal']:>9.2f} | top {stats['all_wheels_top']:.0%}"
+                      f"{stats['mean_steps']:>6.2f} {stats['mean_time_to_goal']:>9.2f} | top {stats['all_wheels_top']:.0%} course {stats['course_best']:.1f}"
                       + (f" | flip {stats['flipped']:.0%} retreat0.3m {stats['reversed']:.0%} home {stats['returned']:.0%} delay {stats['reverse_delay']:.2f}s"
                          if args_cli.reverse_at is not None else "")
                       + (f" | turned {stats['turned']:.0%} err {stats['turn_err']:.2f}rad moved0.3m {stats['moved']:.0%} "

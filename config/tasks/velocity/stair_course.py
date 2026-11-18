@@ -264,6 +264,11 @@ class StairCourse:
         # of the tile after ``risers`` treads on each side. For this tile that is 1.0 m, not 1.5 m.
         terrain_extent = float(generator.size[0]) - 2.0 * float(stairs.border_width)
         self.platform_half = 0.5 * (terrain_extent - 2.0 * self.risers * self.step_width)
+        # The outer ring of the inverted pyramid is one more riser above the last tread
+        # (centre platform is ``risers + 1`` steps below it).  It is a 1 m strip: this tile's
+        # 0.5 m border plus the neighbour's, so it extends to ``map_half + border``.
+        self.top_step = self.risers + 1
+        self.top_extent = self.map_half + float(stairs.border_width)
         self.required_steps = torch.tensor(
             env.cfg.stair_required_steps, dtype=torch.float, device=self.device
         )
@@ -357,12 +362,16 @@ class StairCourse:
         )
         active = (speed > 0.1) & stable & self.is_stair
         boundary = self.platform_half + (self.height_steps - 1.0) * self.step_width
-        on_patch = radial < self.map_half
+        is_top = self.height_steps >= self.top_step
+        on_patch = radial < torch.where(is_top, torch.full_like(radial, self.top_extent), torch.full_like(radial, self.map_half))
+        upper = torch.where(
+            is_top, torch.full_like(boundary, self.top_extent), boundary + self.step_width + self.horizontal_scale
+        )
         matching = (
             (self.height_steps >= 1.0)
-            & (self.height_steps <= self.risers)
+            & (self.height_steps <= self.top_step)
             & (radial >= boundary - self.horizontal_scale)
-            & (radial <= boundary + self.step_width + self.horizontal_scale)
+            & (radial <= upper)
             & on_patch
         )
         landed = contact & matching & active[:, None]
@@ -392,7 +401,7 @@ class StairCourse:
         self.relief = ((span - 0.03) / 0.17).clamp(0.0, 1.0) * (
             moving & stable & supported
         ).float()
-        edges = self.platform_half + torch.arange(self.risers, device=self.device) * self.step_width
+        edges = self.platform_half + torch.arange(self.top_step, device=self.device) * self.step_width
         near_edge = ((radial[:, :, None] - edges).abs().amin(dim=(1, 2)) < 0.14)
         negotiating = active & near_edge & supported
         edge_relief = (self.step_height / 0.20).clamp(0.0, 1.0) * negotiating.float()

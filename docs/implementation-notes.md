@@ -54,7 +54,7 @@
 | §3.2 | 速度 MSE、swap、Sinkhorn 32/3.0/0.05×3、PPO 24/5/4/1e-3/0.01/0.003、estimator Adam 1e-3/clip 10 | `him.py`、`ppo_cfg.py` | 一致 |
 | §3.3 | ONNX 只含 encoder+actor | `export_onnx.py` | 一致 |
 | §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
-| §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.20/0.30；max_init 0–1；stair course | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10；`required_stair_steps=(3,4,6,7,8,9,9,9,9,9)` |
+| §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.20/0.30；max_init 0–1；stair course | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10；`required_stair_steps=(3,4,6,7,8,11,11,11,11,11)` |
 | §4.3 | 七类桶 10/15/20/15/20/15/5；10 s；vx 限速 2.0/2.0/2.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，\|vx\|≥1.0 时 vy=0；yaw rate 0.1–0.8 保持 1–2.5 s；0.5 Hz 低通 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；目标积分、松键锁存与 K204 对齐；stairs 40/20/20/20，含后退 0.5–2.0 和横移 0.15–0.2 |
 | §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | `wheel_contact` 只平地；楼梯 `supported_stair_progress=0.5`、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`、`stair_pitch_posture=+0.5`；`feet_air_time` 只 flat 转向/横移；`feet_clearance` 关闭；`flat_straight_stance`（-0.5，平地直行）；`terrain_orientation_l2` 在 stairs 放开 pitch |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |

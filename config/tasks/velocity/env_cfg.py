@@ -590,8 +590,9 @@ class RedDogVelocityEnvCfg(ManagerBasedRLEnvCfg):
     events: EventCfg = EventCfg()
     curriculum: CurriculumCfg = CurriculumCfg()
     # Required whole-body stair progress per terrain row.  Row 9 is the 20 cm target;
-    # the first rows are short flights so the stair course can promote early.
-    stair_required_steps: tuple[int, ...] = (3, 4, 6, 7, 8, 9, 9, 9, 9, 9)
+    # the first rows are short flights so the stair course can promote early.  11 = all four
+    # wheels on the outer ring above the tenth riser (the 10 treads plus the last step up).
+    stair_required_steps: tuple[int, ...] = (3, 4, 6, 7, 8, 11, 11, 11, 11, 11)
 
     sim: SimulationCfg = SimulationCfg(
         dt=0.005,
