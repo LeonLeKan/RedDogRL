@@ -940,6 +940,7 @@ def terrain_levels_vel(
                 failed,
                 env.reset_time_outs[env_ids],
                 stair_levels,
+                course.command_type()[env_ids],
             )
         levels = torch.where(course.is_stair[env_ids], stair_levels, levels)
     levels = levels.clamp(0, max_level)

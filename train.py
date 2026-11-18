@@ -131,6 +131,15 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
                 f"stalled {stair_stats.get('Stair/stalled_frac', 0.0):.2f}"
             )
 
+        cmd_parts = []
+        for tag in ("up_fwd", "up_back", "up_turn", "down_fwd", "down_back"):
+            ratio = stair_stats.get(f"StairCmd/travel_ratio_{tag}")
+            if ratio is not None:
+                fall = stair_stats.get(f"StairCmd/fall_{tag}")
+                cmd_parts.append(f"{tag} r{ratio:.2f}" + (f" fall{fall:.2f}" if fall is not None else ""))
+        if cmd_parts:
+            print("        cmd:   " + " | ".join(cmd_parts))
+
         if writer is not None:
             writer.add_scalar("Train/mean_step_reward", mean_reward, iteration)
             for key, value in losses.items():

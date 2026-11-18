@@ -29,6 +29,10 @@ class StairStats:
         "completed", "best_sum", "up", "down",
     )
     STEP_KEYS = ("near", "stalled", "airborne", "span", "ratio", "negotiating")
+    # Command types for the per-command breakdown.  Turn means |yaw-rate command| > 0.25 rad/s
+    # (it wins over the vx sign); forward/back are by the sign of vx, lateral is vx ~ 0.
+    CMD_TYPES = ("fwd", "back", "lat", "turn")
+    TERRAIN_DIRS = ("up", "down")
 
     def __init__(self, course):
         self.course = course
@@ -38,11 +42,15 @@ class StairStats:
         self.step_row = {k: torch.zeros(self.rows, device=device) for k in self.STEP_KEYS}
         self.dir_n = torch.zeros(2, device=device)  # [terrain going up, terrain going down]
         self.dir_pass = torch.zeros(2, device=device)
+        # [terrain dir, command type, (steps, stalled steps, summed travel ratio)]
+        self.cmd_step = torch.zeros(2, 4, 3, device=device)
+        # [terrain dir, command type, (episodes ended, of which fell)]
+        self.cmd_ep = torch.zeros(2, 4, 2, device=device)
         self.env_steps = torch.zeros((), device=device)
         self.active_steps = torch.zeros((), device=device)
         self.contact_loss_sum = torch.zeros((), device=device)
 
-    def record_episodes(self, env_ids, levels, failed, timed_out, new_levels) -> None:
+    def record_episodes(self, env_ids, levels, failed, timed_out, new_levels, cmd_type=None) -> None:
         course = self.course
         stair = course.is_stair[env_ids]
         if not torch.any(stair):
@@ -72,10 +80,15 @@ class StairStats:
         add("best_sum", best)
         add("up", new > lv)
         add("down", new < lv)
+        if cmd_type is not None:
+            flat = (1 - up_terrain) * 4 + cmd_type[stair].long()  # row 0 = up terrain, row 1 = down terrain
+            view = self.cmd_ep.view(8, 2)
+            view.index_add_(0, flat, torch.stack([torch.ones_like(best), failed.float()], dim=1))
         self.dir_n.index_add_(0, up_terrain, torch.ones_like(best))
         self.dir_pass.index_add_(0, up_terrain, passed.float())
 
-    def step(self, levels, stair, active_cmd, near_steps, negotiating, stalled, airborne, span, ratio, contact_loss):
+    def step(self, levels, stair, active_cmd, near_steps, negotiating, stalled, airborne, span, ratio, contact_loss,
+             cmd_type=None, up_terrain=None):
         rows = self.rows
         lv = levels.long().clamp(0, rows - 1)
         self.env_steps += stair.sum()
@@ -84,6 +97,12 @@ class StairStats:
 
         def add(key, mask, value):
             self.step_row[key].index_add_(0, lv[mask], value[mask].float())
+
+        if cmd_type is not None:
+            flat = (1 - up_terrain.long()) * 4 + cmd_type.long()
+            view = self.cmd_step.view(8, 3)
+            payload = torch.stack([torch.ones_like(span), stalled.float(), ratio], dim=1)[active_cmd]
+            view.index_add_(0, flat[active_cmd], payload)
 
         add("near", near_steps, torch.ones_like(span))
         add("stalled", near_steps & stalled, torch.ones_like(span))
@@ -134,6 +153,20 @@ class StairStats:
                 out[f"StairLevel/airborne_wheels_L{tag}"] = sr["airborne"][row].item() / neg
                 out[f"StairLevel/wheel_span_cm_L{tag}"] = 100.0 * sr["span"][row].item() / neg
 
+        cmd_step = self.cmd_step.cpu()
+        cmd_ep = self.cmd_ep.cpu()
+        active_total = cmd_step[..., 0].sum().item()
+        for d, dname in enumerate(self.TERRAIN_DIRS):
+            for t, tname in enumerate(self.CMD_TYPES):
+                tag = f"{dname}_{tname}"
+                steps = cmd_step[d, t, 0].item()
+                if steps > 0:
+                    out[f"StairCmd/steps_frac_{tag}"] = steps / active_total
+                    out[f"StairCmd/stalled_{tag}"] = cmd_step[d, t, 1].item() / steps
+                    out[f"StairCmd/travel_ratio_{tag}"] = cmd_step[d, t, 2].item() / steps
+                if cmd_ep[d, t, 0] > 0:
+                    out[f"StairCmd/fall_{tag}"] = (cmd_ep[d, t, 1] / cmd_ep[d, t, 0]).item()
+
         env_steps = self.env_steps.item()
         if env_steps > 0:
             out["Stair/command_active_frac"] = self.active_steps.item() / env_steps
@@ -161,7 +194,7 @@ class StairStats:
             for row in range(self.rows):
                 out[f"StairLevel/env_frac_L{row:02d}"] = frac[row].item()
 
-        for value in (*self.ep.values(), *self.step_row.values(), self.dir_n, self.dir_pass,
+        for value in (*self.ep.values(), *self.step_row.values(), self.dir_n, self.dir_pass, self.cmd_step, self.cmd_ep,
                       self.env_steps, self.active_steps, self.contact_loss_sum):
             value.zero_()
         return out
@@ -387,7 +420,15 @@ class StairCourse:
             span=span,
             ratio=(travel / speed.clamp(min=0.1)).clamp(-1.0, 2.0),
             contact_loss=self.contact_loss,
+            cmd_type=self.command_type(),
+            up_terrain=self.direction > 0,
         )
+
+    def command_type(self) -> torch.Tensor:
+        """0 forward, 1 backward, 2 lateral, 3 turn (|yaw-rate command| > 0.25 rad/s) per env."""
+        command = self.env.command_manager.get_command("base_velocity")
+        kind = torch.where(command[:, 0] > 0.1, 0, torch.where(command[:, 0] < -0.1, 1, 2))
+        return torch.where(command[:, 2].abs() > 0.25, torch.full_like(kind, 3), kind)
 
     def flush_stats(self) -> dict[str, float]:
         return self.stats.flush() if self.stats is not None else {}

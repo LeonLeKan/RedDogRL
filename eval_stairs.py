@@ -25,9 +25,11 @@ initial-pose randomisation stay on so the numbers reflect the training distribut
 
 import argparse
 import json
+import math
 import os
 import sys
 
+TURN_SECONDS = 6.0  # time allowed for the in-place turn before the command resumes
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -40,12 +42,17 @@ parser = argparse.ArgumentParser(description="Fixed stair benchmark for redDog c
 utils.add_args(parser)
 add_launcher_args(parser)
 parser.add_argument("--checkpoints", nargs="+", required=True, help="Checkpoint files or run directories.")
-parser.add_argument("--terrain", choices=("stairs_up", "stairs_down"), default="stairs_up")
+parser.add_argument("--terrain", choices=("stairs_up", "stairs_down", "flat"), default="stairs_up")
 parser.add_argument("--heights", type=float, nargs="+", default=[10.0, 12.5, 15.0, 17.5, 20.0, 22.5, 25.0],
                     help="Step heights to test [cm]; snapped to the row whose real riser height is closest.")
 parser.add_argument("--vx", type=float, nargs="+", default=[0.5, 1.0],
                     help="Fixed vx commands [m/s]; negative drives backwards.")
 parser.add_argument("--goal_steps", type=int, default=8, help="Risers the base must cross to count as success.")
+parser.add_argument("--reverse_at", type=int, default=None,
+                    help="Flip the vx command sign once the base reaches this riser; reports reversal behaviour.")
+parser.add_argument("--turn_deg", type=float, default=None,
+                    help="Stop and turn in place by this angle [deg] (heading controller), then resume vx.")
+parser.add_argument("--turn_at", type=int, default=0, help="Riser the base must reach before the turn starts (0 = at start).")
 parser.add_argument("--obs_noise", action="store_true",
                     help="Keep the training observation noise (default off, so results stay comparable with clean runs).")
 parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
@@ -115,7 +122,7 @@ def load_actor(train_cfg, checkpoint: str, device):
     return actor.to(device).eval(), state.get("iteration", "?")
 
 
-def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps):
+def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0):
     """One full first episode on every env; returns per-env tensors."""
     import torch
 
@@ -123,8 +130,8 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps)
     risers, platform_half, step_width = geometry
     n = env.num_envs
 
-    category = 1
-    direction = 1.0 if terrain_name == "stairs_up" else -1.0
+    category = 0 if terrain_name == "flat" else 1
+    direction = {"stairs_up": 1.0, "stairs_down": -1.0, "flat": 0.0}[terrain_name]
     terrain.terrain_levels[:] = level
     terrain.terrain_types[:] = column
     terrain.env_origins[:] = terrain.terrain_origins[level, column]
@@ -158,13 +165,25 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps)
     best = torch.zeros(n, device=env.device)
     reach_time = torch.full((n,), float("nan"), device=env.device)
     z_gain = torch.zeros(n, device=env.device)
+    course = env._reddog_stair_course
+    flip_time = torch.full((n,), float("nan"), device=env.device)
+    back_time = torch.full((n,), float("nan"), device=env.device)  # moving back toward the start after the flip
+    top_time = torch.full((n,), float("nan"), device=env.device)  # all four wheels on the top surface
+    nan = lambda: torch.full((n,), float("nan"), device=env.device)  # noqa: E731
+    turn_t0, stamp, move_delay, dist5, align_err = nan(), nan(), nan(), nan(), nan()
+    start_xy = torch.zeros(n, 2, device=env.device)
+    flip_radius = torch.zeros(n, device=env.device)
+    home_time = torch.full((n,), float("nan"), device=env.device)  # back on the start platform after the flip
     start_z = robot.data.root_pos_w.torch[:, 2].clone()
+    from config.red_dog_cfg import WHEEL_RADIUS
 
+    causes = {}
     max_steps = int(env.max_episode_length) + 2
     for step in range(max_steps):
         with torch.no_grad():
             actions = actor.act_deterministic(obs["policy"].to(env.device))
         obs, _, terminated, time_outs, _ = env.step(actions)
+        now = (step + 1) * env.step_dt
 
         # Score the pre-reset state of envs that are still on their first episode.
         pos = robot.data.root_pos_w.torch
@@ -178,25 +197,82 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps)
         scored = alive & ~done  # a done env has already been reset to the start pose
         best = torch.where(scored, torch.maximum(best, index), best)
         z_gain = torch.where(scored, torch.maximum(z_gain, (pos[:, 2] - start_z).abs()), z_gain)
+        vx_now = torch.full((n,), float(vx), device=env.device)
+        if reverse_at is not None:
+            flip = scored & (best >= reverse_at) & torch.isnan(flip_time)
+            flip_time[flip] = now
+            flip_radius[flip] = radius[flip]
+            vx_now = torch.where(~torch.isnan(flip_time), -vx_now, vx_now)
+            back = scored & ~torch.isnan(flip_time) & torch.isnan(back_time) & (radius <= flip_radius - 0.30)
+            back_time[back] = now - flip_time[back]
+            home = scored & ~torch.isnan(flip_time) & torch.isnan(home_time) & (index == 0)
+            home_time[home] = now - flip_time[home]
+        if turn_deg is not None:
+            # Stop, turn in place by turn_deg through the heading controller, then resume vx.
+            trigger = scored & torch.isnan(turn_t0) & (best >= turn_at)
+            turn_t0[trigger] = now
+            command_term.heading_target[trigger] = command_term.heading_unwrapped[trigger] + math.radians(turn_deg)
+            resume_t = turn_t0 + TURN_SECONDS
+            vx_now = torch.where(~torch.isnan(turn_t0) & (now < resume_t), torch.zeros_like(vx_now), vx_now)
+            first = scored & ~torch.isnan(turn_t0) & (now >= resume_t) & torch.isnan(stamp)
+            stamp[first] = now
+            start_xy[first] = pos[first, :2]
+            err = (command_term.heading_target - command_term.heading_unwrapped).abs()
+            align_err[first] = err[first]
+            moved = scored & ~torch.isnan(stamp) & torch.isnan(move_delay) & (torch.linalg.norm(pos[:, :2] - start_xy, dim=1) >= 0.3)
+            move_delay[moved] = now - stamp[moved]
+            late = scored & ~torch.isnan(stamp) & torch.isnan(dist5) & (now - stamp >= 5.0)
+            dist5[late] = torch.linalg.norm(pos[late, :2] - start_xy[late], dim=1)
+        command[:, 0] = vx_now
+
+        surface = robot.data.body_pos_w.torch[:, course.asset_cfg.body_ids, 2] - WHEEL_RADIUS
+        top_z = origin[:, 2] + origin[:, 2].abs()  # outer ring of the inverted pyramid (0 m)
+        top = scored & torch.isnan(top_time) & ((surface.min(1).values - top_z) >= -0.03)
+        top_time[top] = now
         newly = scored & (best >= goal_steps) & torch.isnan(reach_time)
-        reach_time[newly] = (step + 1) * env.step_dt
-        fell |= alive & terminated & ~time_outs
+        reach_time[newly] = now
+        newly_fell = alive & terminated & ~time_outs
+        for name in env.termination_manager.active_terms:
+            hit = env.termination_manager.get_term(name)[newly_fell]
+            causes[name] = causes.get(name, 0) + int(hit.sum())
+        fell |= newly_fell
         alive &= ~done
         if not alive.any():
             break
-    return best, fell, reach_time, z_gain
+    return {"best": best, "fell": fell, "reach_time": reach_time, "flip_time": flip_time, "back_time": back_time,
+            "top_time": top_time, "home_time": home_time, "turn_t0": turn_t0, "stamp": stamp,
+            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes}
 
 
-def summarize(best, fell, reach_time, goal_steps):
+def _mean(values):
     import torch
 
-    success = best >= goal_steps
-    times = reach_time[~torch.isnan(reach_time)]
+    values = values[~torch.isnan(values)]
+    return values.mean().item() if values.numel() else float("nan")
+
+
+def summarize(r, goal_steps):
+    import torch
+
+    def frac(t):
+        return (~torch.isnan(t)).float().mean().item()
+
     return {
-        "success": success.float().mean().item(),
-        "fall": fell.float().mean().item(),
-        "mean_steps": best.mean().item(),
-        "mean_time_to_goal": times.mean().item() if times.numel() else float("nan"),
+        "success": (r["best"] >= goal_steps).float().mean().item(),
+        "fall": r["fell"].float().mean().item(),
+        "mean_steps": r["best"].mean().item(),
+        "mean_time_to_goal": _mean(r["reach_time"]),
+        "all_wheels_top": frac(r["top_time"]),
+        "flipped": frac(r["flip_time"]),
+        "reversed": frac(r["back_time"]),
+        "returned": frac(r["home_time"]),
+        "reverse_delay": _mean(r["back_time"]),
+        "turned": frac(r["stamp"]),
+        "turn_err": _mean(r["align_err"]),
+        "moved": frac(r["move_delay"]),
+        "move_delay": _mean(r["move_delay"]),
+        "dist5": _mean(r["dist5"]),
+        "causes": r["causes"],
     }
 
 
@@ -234,12 +310,20 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
         for height_cm in args_cli.heights:
             level, height = level_for_height(terrain, column, geometry[0], height_cm / 100.0)
             for vx in args_cli.vx:
-                stats = summarize(*run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal)[:3], goal)
+                outcome = run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal,
+                                    args_cli.reverse_at, args_cli.turn_deg, args_cli.turn_at)
+                stats = summarize(outcome, goal)
                 row = {"checkpoint": checkpoint, "iteration": iteration, "terrain": args_cli.terrain,
                        "level": level, "height_cm": round(height * 100.0, 2), "vx": vx, **stats}
                 results.append(row)
                 print(f"{row['height_cm']:>10.1f} {vx:>+6.2f} | {stats['success']:>8.2%} {stats['fall']:>6.1%} "
-                      f"{stats['mean_steps']:>6.2f} {stats['mean_time_to_goal']:>9.2f}")
+                      f"{stats['mean_steps']:>6.2f} {stats['mean_time_to_goal']:>9.2f} | top {stats['all_wheels_top']:.0%}"
+                      + (f" | flip {stats['flipped']:.0%} retreat0.3m {stats['reversed']:.0%} home {stats['returned']:.0%} delay {stats['reverse_delay']:.2f}s"
+                         if args_cli.reverse_at is not None else "")
+                      + (f" | turned {stats['turned']:.0%} err {stats['turn_err']:.2f}rad moved0.3m {stats['moved']:.0%} "
+                         f"delay {stats['move_delay']:.2f}s dist5s {stats['dist5']:.2f}m"
+                         if args_cli.turn_deg is not None else "")
+                      + (f" | causes {stats['causes']}" if stats["fall"] > 0 else ""))
 
     print("\n=== summary: mean success per checkpoint (all heights x vx) ===")
     for path in dict.fromkeys(r["checkpoint"] for r in results):
