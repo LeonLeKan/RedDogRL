@@ -29,6 +29,10 @@ import math
 import os
 import sys
 
+SNAP_NAMES = ("rear_gap_mean", "rear_gap_max", "rear_h_mean", "rear_h_min", "front_beyond", "front_h_mean",
+              "body_above_ring", "pitch_deg", "body_vx", "rear_force_N", "front_force_N", "rear_leg_tq_frac",
+              "rear_wheel_tq_frac", "rear_leg_lim_margin", "yaw_deg")
+SNAP_AGES = (0.5, 1.0, 2.0, 4.0)
 SERIES_F = 10
 SERIES_NAMES = ("rear_wheel_speed", "rear_wheel_vel", "rear_contact", "rear_leg_dev", "rear_leg_act", "rear_wheel_act",
                 "front_wheel_vel", "pitch_deg", "body_vx", "rear_leg_speed")
@@ -64,6 +68,8 @@ parser.add_argument("--stochastic", action="store_true",
 parser.add_argument("--trace_top", action="store_true",
                     help="Report how the last riser (outer ring) is reached: front/rear timing and the state of "
                          "envs whose front wheels are on the ring but a rear wheel is not.")
+parser.add_argument("--friction", type=float, default=None,
+                    help="Fix static/dynamic friction of every body to this value (default: training randomisation 0.35-1.5).")
 parser.add_argument("--obs_noise", action="store_true",
                     help="Keep the training observation noise (default off, so results stay comparable with clean runs).")
 parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
@@ -202,6 +208,8 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
     from config.red_dog_cfg import JOINT_NAMES
 
     jids = robot.find_joints(JOINT_NAMES, preserve_order=True)[0]
+    snaps = torch.full((len(SNAP_AGES), n, len(SNAP_NAMES)), float("nan"), device=env.device)
+    edge_r = course.platform_half + course.risers * course.step_width  # radial where the ring starts
     series_refs = (5, ring)  # aligned on the front pair first reaching these risers
     n_bins = 16  # 0.5 s each
     series = [torch.zeros(n, n_bins, SERIES_F, device=env.device) for _ in series_refs]
@@ -290,6 +298,37 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
                     b = (age[idx] / 0.5).long().clamp(0, n_bins - 1)
                     series[ref_i][idx, b] += feats[idx]
                     series_cnt[ref_i][idx, b] += 1.0
+            age_ring = now - tf_k[:, ring - 1]
+            due = [(a, scored & ~torch.isnan(age_ring) & (age_ring >= a - 1e-6) & torch.isnan(snaps[i, :, 0]))
+                   for i, a in enumerate(SNAP_AGES)]
+            if any(m.any() for _, m in due):
+                wheel_pos = robot.data.body_pos_w.torch[:, course.asset_cfg.body_ids, :]
+                rad = (wheel_pos[:, :, :2] - origin[:, None, :2]).abs().amax(dim=2)
+                hcont = (wheel_pos[:, :, 2] - WHEEL_RADIUS - origin[:, None, 2]) / course.step_height[:, None]
+                force = torch.linalg.norm(
+                    env.scene.sensors[course.sensor_cfg.name].data.net_forces_w.torch[:, course.sensor_cfg.body_ids], dim=2)
+                try:
+                    tq = robot.data.applied_torque.torch[:, jids].abs()
+                except Exception:  # noqa: BLE001
+                    tq = torch.zeros_like(jp)
+                try:
+                    lo = robot.data.joint_pos_limits_lower.torch[:, jids]
+                    hi = robot.data.joint_pos_limits_upper.torch[:, jids]
+                except Exception:  # noqa: BLE001
+                    lo, hi = jp - 1.0, jp + 1.0
+                margin = torch.minimum(jp - lo, hi - jp)[:, legs].min(1).values
+                gap = edge_r - rad
+                yaw = torch.rad2deg(command_term.heading_unwrapped)
+                snap_feats = torch.stack([
+                    gap[:, 2:].mean(1), gap[:, 2:].max(1).values, hcont[:, 2:].mean(1), hcont[:, 2:].min(1).values,
+                    -gap[:, :2].mean(1), hcont[:, :2].mean(1),
+                    robot.data.root_pos_w.torch[:, 2] - (origin[:, 2] + ring * course.step_height),
+                    torch.rad2deg(torch.asin((-robot.data.projected_gravity_b.torch[:, 0]).clamp(-1, 1))),
+                    robot.data.root_lin_vel_b.torch[:, 0], force[:, 2:].sum(1), force[:, :2].sum(1),
+                    (tq[:, legs] / 76.4).max(1).values, (tq[:, [11, 15]] / 21.6).max(1).values, margin, yaw,
+                ], dim=1)
+                for i, (_, m) in enumerate(due):
+                    snaps[i][m] = snap_feats[m]
             gravity = robot.data.projected_gravity_b.torch
             cmd = command[:, :2]
             cmd_speed = torch.linalg.norm(cmd, dim=1).clamp(min=0.1)
@@ -323,7 +362,7 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
             "top_time": top_time, "home_time": home_time, "turn_t0": turn_t0, "stamp": stamp,
             "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best, "seen": seen, "trace": {"t_front": t_front, "t_all": t_all, "t_end": t_end, "snap": snap,
                                        "front_only_steps": front_only_steps, "tf_k": tf_k, "tr_k": tr_k,
-                                       "series": series, "series_cnt": series_cnt, "series_refs": series_refs}}
+                                       "series": series, "series_cnt": series_cnt, "series_refs": series_refs, "snaps": snaps}}
 
 
 def _mean(values):
@@ -408,6 +447,26 @@ def _series_table(r):
     return tables
 
 
+def _snap_table(r):
+    """State at fixed ages after the front pair reaches the ring, for envs that go on to get stuck vs succeed."""
+    import torch
+
+    t = r["trace"]
+    ring = t["tf_k"].shape[1]
+    ok = ~torch.isnan(t["tf_k"][:, ring - 1]) & ~torch.isnan(t["tr_k"][:, ring - 1])
+    stuck = ~torch.isnan(t["tf_k"][:, ring - 1]) & torch.isnan(t["tr_k"][:, ring - 1])
+    lines = []
+    for i, age in enumerate(SNAP_AGES):
+        snap = t["snaps"][i]
+        have = ~torch.isnan(snap[:, 0])
+        for name, mask in (("ok", ok), ("stuck", stuck)):
+            m = mask & have
+            if m.sum() < 2:
+                continue
+            lines.append((age, name, int(m.sum()), snap[m].mean(0).tolist(), snap[m].std(0).tolist()))
+    return lines
+
+
 def summarize(r, goal_steps):
     import torch
 
@@ -444,6 +503,10 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
     env_cfg.curriculum.terrain_levels = None
     if not args_cli.obs_noise:
         env_cfg.observations.policy.k204.params["noise"] = None
+    if args_cli.friction is not None:
+        material = env_cfg.events.randomize_rigid_body_material.params
+        material["static_friction_range"] = (args_cli.friction, args_cli.friction)
+        material["dynamic_friction_range"] = (args_cli.friction, args_cli.friction)
     if not args_cli.disturb:
         env_cfg.events.push_robot = None
         env_cfg.events.apply_external_force = None
@@ -499,6 +562,10 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
                             if tab["support"][b] < 2:
                                 continue
                             print(f"             {b * 0.5:4.1f}  " + " ".join(f"{v:11.3f}" for v in tab["mean"][b].tolist()))
+                    print("           snapshots (mean over envs; ok = rear later reaches the ring, stuck = never)")
+                    print("             age grp    n  " + " ".join(f"{n[:11]:>11}" for n in SNAP_NAMES))
+                    for age, name, count, mean, _ in _snap_table(outcome):
+                        print(f"             {age:3.1f} {name:>5} {count:4d}  " + " ".join(f"{v:11.3f}" for v in mean))
                     for item in stats["trace"].get("per_riser", []):
                         print(f"           riser {item['k']:>2}: front {item['front']:>3} rear_never {item['rear_never']:.3f} "
                               f"lag mean {item['lag_mean']} p90 {item['lag_p90']}")
