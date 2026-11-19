@@ -202,6 +202,10 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
     snap = {k: torch.zeros(n, device=env.device) for k in
             ("rear_min_hs", "rear_contact", "pitch", "radius", "speed_ratio", "cmd_fwd", "rear_best_min")}
     front_only_steps = torch.zeros(n, device=env.device)
+    lift_sum = torch.zeros(n, device=env.device)  # integrated rear_lift reward (per second, unweighted)
+    lift_steps = torch.zeros(n, device=env.device)
+    lift_before_ring = torch.zeros(n, device=env.device)
+    gate_dbg = torch.zeros(8, device=env.device)  # window steps, then how many fail each gate condition
     ks = torch.arange(1, ring + 1, device=env.device, dtype=torch.float)
     tf_k = torch.full((n, ring), float("nan"), device=env.device)  # front pair on riser k
     tr_k = torch.full((n, ring), float("nan"), device=env.device)  # rear pair on riser k
@@ -268,7 +272,24 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
         else:
             command[:, 0] = vx_now
 
+        lift_now = course.rear_lift
+        lift_sum += torch.where(scored, lift_now * env.step_dt, torch.zeros_like(lift_now))
+        lift_steps += (scored & (lift_now != 0)).float()
+        lift_before_ring += torch.where(scored & (course.wheel_best.max(1).values < ring - 1), lift_now.abs(), torch.zeros_like(lift_now))
         if trace:
+            hs = course.height_steps
+            z = robot.data.body_pos_w.torch[:, course.asset_cfg.body_ids, 2] - WHEEL_RADIUS
+            hc = (z - origin[:, 2:3]) / course.step_height[:, None]
+            win = scored & ((hc[:, 2:] > 10.1) & (hc[:, 2:] < 10.9)).any(1) & (hs[:, :2].min(1).values >= 11)
+            gr = robot.data.projected_gravity_b.torch
+            ct = env.scene.sensors[course.sensor_cfg.name].data.current_contact_time.torch[:, course.sensor_cfg.body_ids] > 0.0
+            stable_ = (-gr[:, 2] > 0.85) & (torch.linalg.norm(robot.data.root_ang_vel_b.torch, dim=1) < 1.5)
+            ref_ok = ((course.wheel_best[:, 2:] == 10) & (hc[:, 2:] > 10.1) & (hc[:, 2:] < 10.9)).any(1)
+            gate_dbg += torch.stack([win.sum().float(), (win & ~stable_).sum().float(),
+                                     (win & ~ct[:, :2].any(1)).sum().float(), (win & ~ref_ok).sum().float(),
+                                     (win & (command[:, 0] <= 0.1)).sum().float(),
+                                     (win & course.rear_gate_prev.any(1)).sum().float(), torch.zeros((), device=env.device),
+                                     torch.zeros((), device=env.device)])
             wb = course.wheel_best
             front_on = (wb[:, :2] >= ring).all(1)
             all_on = (wb >= ring).all(1)
@@ -362,7 +383,8 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
             "top_time": top_time, "home_time": home_time, "turn_t0": turn_t0, "stamp": stamp,
             "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best, "seen": seen, "trace": {"t_front": t_front, "t_all": t_all, "t_end": t_end, "snap": snap,
                                        "front_only_steps": front_only_steps, "tf_k": tf_k, "tr_k": tr_k,
-                                       "series": series, "series_cnt": series_cnt, "series_refs": series_refs, "snaps": snaps}}
+                                       "series": series, "series_cnt": series_cnt, "series_refs": series_refs, "snaps": snaps,
+                                       "lift_sum": lift_sum, "lift_steps": lift_steps, "lift_before_ring": lift_before_ring, "gate_dbg": gate_dbg}}
 
 
 def _mean(values):
@@ -409,6 +431,11 @@ def _trace_stats(r):
                         "lag_mean": round(lag.mean().item(), 2) if lag.numel() else None,
                         "lag_p90": round(lag.quantile(0.9).item(), 2) if lag.numel() else None})
     out["per_riser"] = per
+    got = allon
+    out["rear_lift_total_ok"] = t["lift_sum"][got].mean().item() if got.any() else float("nan")
+    out["rear_lift_total_stuck"] = t["lift_sum"][stuck].mean().item() if stuck.any() else float("nan")
+    out["gate_dbg"] = [round(v, 0) for v in t["gate_dbg"].tolist()[:6]]
+    out["rear_lift_before_ring"] = t["lift_before_ring"].sum().item()
     if stuck.any():
         snap = t["snap"]
         out["stuck"] = {

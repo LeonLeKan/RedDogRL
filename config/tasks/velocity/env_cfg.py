@@ -227,6 +227,15 @@ class RewardsCfg:
             "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
         },
     )
+    stair_rear_lift = RewTerm(
+        func=mdp.StairRearLift,
+        weight=0.25,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
+    )
     stair_stall = RewTerm(
         func=mdp.StairStall,
         weight=-0.5,

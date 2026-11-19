@@ -383,6 +383,18 @@ class SupportedStairProgress(ManagerTermBase):
         return self.course.progress_reward
 
 
+class StairRearLift(ManagerTermBase):
+    """Dense shaping for a rear wheel rising onto the outer ring once the front pair is up."""
+
+    def __init__(self, cfg: RewTerm, env):
+        super().__init__(cfg, env)
+        self.course = get_stair_course(env, cfg.params["sensor_cfg"], cfg.params["asset_cfg"])
+
+    def __call__(self, env, command_name, sensor_cfg, asset_cfg):
+        self.course.update()
+        return self.course.rear_lift
+
+
 class StairStall(ManagerTermBase):
     """Penalize holding a stair without making progress along the command."""
 

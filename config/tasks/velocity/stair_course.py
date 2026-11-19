@@ -221,6 +221,10 @@ class StairCourse:
         self.moving_time = torch.zeros(self.num_envs, device=self.device)
         self.relief = torch.zeros(self.num_envs, device=self.device)
         self.progress_reward = torch.zeros(self.num_envs, device=self.device)
+        # Dense shaping for the rear wheels climbing onto the outer ring (see ``rear_lift``).
+        self.rear_lift = torch.zeros(self.num_envs, device=self.device)
+        self.rear_h_prev = torch.zeros(self.num_envs, 2, device=self.device)
+        self.rear_gate_prev = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
         self.contact_loss = torch.zeros(self.num_envs, device=self.device)
         self.last_contacts = torch.zeros(self.num_envs, 4, dtype=torch.bool, device=self.device)
         self.is_stair = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -307,12 +311,14 @@ class StairCourse:
             self.moving_time,
             self.relief,
             self.progress_reward,
+            self.rear_lift,
             self.contact_loss,
             self.height_steps,
             self.body_radius,
         ):
             value[ids] = 0.0
         self.last_contacts[ids] = False
+        self.rear_gate_prev[ids] = False
         self._last_step = -1
 
     # --------------------------------------------------------------------------------------------
@@ -374,11 +380,36 @@ class StairCourse:
             & (radial <= upper)
             & on_patch
         )
+        rear_ref = self.wheel_best[:, 2:].clone()  # levels landed on before this step
         landed = contact & matching & active[:, None]
         candidate = torch.where(landed, self.height_steps, self.wheel_best)
         gain = (candidate - self.wheel_best).clamp(min=0.0)
         self.wheel_best = torch.maximum(self.wheel_best, candidate)
         self.progress_reward = gain.mean(1) / env.step_dt
+
+        # Rear-wheel lift onto the outer ring.  All four wheels stalled at the last riser with
+        # the rear pair pushing against it was the one failure the landing reward could not
+        # tell apart from progress: nothing changed until a wheel actually landed.  While the
+        # front pair is already on the ring and a rear wheel stands on the last tread, reward the
+        # *change* in how far that wheel has risen towards the ring.  It is a potential
+        # difference (clamped to one riser) counted only when the gate was open on both
+        # consecutive steps, so lifting and lowering again earns nothing; landing itself is
+        # still paid by ``progress_reward``.
+        height_cont = (
+            (surface - origins[:, 2].unsqueeze(1)) * self.direction.unsqueeze(1) / self.step_height.unsqueeze(1)
+        )
+        rear_h = height_cont[:, 2:]
+        front_on_ring = (self.height_steps[:, :2].min(1).values >= self.top_step) & contact[:, :2].any(1)
+        gate = (
+            (active & (self.direction > 0) & (command[:, 0] > 0.1) & front_on_ring)[:, None]
+            & (rear_ref == self.top_step - 1)
+        )
+        potential = (rear_h - (self.top_step - 1)).clamp(0.0, 1.0)
+        potential_prev = (self.rear_h_prev - (self.top_step - 1)).clamp(0.0, 1.0)
+        both = gate & self.rear_gate_prev
+        self.rear_lift = ((potential - potential_prev) * both.float()).sum(1) / (4.0 * env.step_dt)
+        self.rear_h_prev = rear_h.clone()
+        self.rear_gate_prev = gate
 
         steps = self.wheel_best.min(1).values
         body_gain = (robot.data.root_pos_w.torch[:, 2] - origins[:, 2] - STAND_HEIGHT) * self.direction

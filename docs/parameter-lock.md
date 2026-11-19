@@ -82,7 +82,7 @@
 - 楼梯：40% 前进 **0.5–2.0 m/s**、20% 后退 **0.5–2.0 m/s**、20% 横移 ±0.15–0.2、20% 转向（vx 0.3、yaw ±0.3 rad/s），不采 stop。
 - 平地直行站姿：`flat_straight_stance` weight -0.5，`|vx|>0.5 && |vy|<0.1 && |wz|<0.1`、只 flat；四轮轮心相对机身的 xy 与默认位姿（±0.281822 / ±0.206179）比较，deadband 0.03、误差尺度 0.05。
 - 楼梯姿态：`terrain_orientation_l2` weight -30；flat 压 pitch/roll；stairs 只压 roll，pitch 在 ±0.40 rad 内不罚、超出 ×0.25；`stair_pitch_posture=+0.5`，按前/后轮台阶高度差跟踪 pitch（相邻台阶约 `atan(step_height/0.5636)`），横移/转向不要求。
-- 楼梯落脚：`supported_stair_progress=0.5`（每个轮子首次落到更高台阶，四轮平均后再乘权重）、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`（只楼梯，带一步接触滞回）。台阶前进**不使用** `feet_air_time`/`feet_clearance`。
+- 楼梯落脚：`supported_stair_progress=0.5`（每个轮子首次落到更高台阶，四轮平均后再乘权重）、`stair_rear_lift=0.25`（只上行前进、前轮已在外圈平台、后轮站在最后一级台阶时，奖励后轮向平台升高的势函数变化量；抬起再放下总和为零）、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`（只楼梯，带一步接触滞回）。台阶前进**不使用** `feet_air_time`/`feet_clearance`。
 - 平地转向/横移：`feet_air_time_ang_z_M20` 保留 +10（threshold 0.2），只对 `flat` 的 yaw/vy 指令生效；`rotation_gait_*` 同样只对 flat 生效；`wheel_contact=0.3` 只平地处生效。
 - 楼梯课程：`required_stair_steps=(3,4,6,7,8,11,11,11,11,11)`，台阶 0.05–0.20 m；按 `best >= required` 升级；非楼梯仍按距离；`terrain_levels` 上限 row 9，`max_init_terrain_level=1`。
 - rough 摔倒惩罚：`bad_orientation_penalty=-250`，与姿态和机身接触终止配合。
