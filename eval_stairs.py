@@ -29,6 +29,9 @@ import math
 import os
 import sys
 
+SERIES_F = 10
+SERIES_NAMES = ("rear_wheel_speed", "rear_wheel_vel", "rear_contact", "rear_leg_dev", "rear_leg_act", "rear_wheel_act",
+                "front_wheel_vel", "pitch_deg", "body_vx", "rear_leg_speed")
 TURN_SECONDS = 6.0  # time allowed for the in-place turn before the command resumes
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
@@ -56,6 +59,11 @@ parser.add_argument("--turn_at", type=int, default=0, help="Riser the base must 
 parser.add_argument("--sampled", action="store_true",
                     help="Use the training command distribution (resampled every 10 s) instead of a fixed vx; "
                          "reports pass rate by which command types the episode contained.")
+parser.add_argument("--stochastic", action="store_true",
+                    help="Sample actions from the policy distribution (as in training) instead of the mean.")
+parser.add_argument("--trace_top", action="store_true",
+                    help="Report how the last riser (outer ring) is reached: front/rear timing and the state of "
+                         "envs whose front wheels are on the ring but a rear wheel is not.")
 parser.add_argument("--obs_noise", action="store_true",
                     help="Keep the training observation noise (default off, so results stay comparable with clean runs).")
 parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
@@ -125,7 +133,7 @@ def load_actor(train_cfg, checkpoint: str, device):
     return actor.to(device).eval(), state.get("iteration", "?")
 
 
-def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0, sampled=False):
+def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0, sampled=False, stochastic=False, trace=False):
     """One full first episode on every env; returns per-env tensors."""
     import torch
 
@@ -183,12 +191,28 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
     from config.red_dog_cfg import WHEEL_RADIUS
 
     causes = {}
+    ring = course.top_step
+    t_front, t_all, t_end = nan(), nan(), nan()
+    snap = {k: torch.zeros(n, device=env.device) for k in
+            ("rear_min_hs", "rear_contact", "pitch", "radius", "speed_ratio", "cmd_fwd", "rear_best_min")}
+    front_only_steps = torch.zeros(n, device=env.device)
+    ks = torch.arange(1, ring + 1, device=env.device, dtype=torch.float)
+    tf_k = torch.full((n, ring), float("nan"), device=env.device)  # front pair on riser k
+    tr_k = torch.full((n, ring), float("nan"), device=env.device)  # rear pair on riser k
+    from config.red_dog_cfg import JOINT_NAMES
+
+    jids = robot.find_joints(JOINT_NAMES, preserve_order=True)[0]
+    series_refs = (5, ring)  # aligned on the front pair first reaching these risers
+    n_bins = 16  # 0.5 s each
+    series = [torch.zeros(n, n_bins, SERIES_F, device=env.device) for _ in series_refs]
+    series_cnt = [torch.zeros(n, n_bins, device=env.device) for _ in series_refs]
     seen = torch.zeros(n, 4, dtype=torch.bool, device=env.device)  # command types met in the episode
     course_best = torch.zeros(n, device=env.device)
     max_steps = int(env.max_episode_length) + 2
     for step in range(max_steps):
         with torch.no_grad():
-            actions = actor.act_deterministic(obs["policy"].to(env.device))
+            history = obs["policy"].to(env.device)
+            actions = actor.distribution(history).sample() if stochastic else actor.act_deterministic(history)
         obs, _, terminated, time_outs, _ = env.step(actions)
         now = (step + 1) * env.step_dt
 
@@ -236,6 +260,51 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
         else:
             command[:, 0] = vx_now
 
+        if trace:
+            wb = course.wheel_best
+            front_on = (wb[:, :2] >= ring).all(1)
+            all_on = (wb >= ring).all(1)
+            t_front[scored & front_on & torch.isnan(t_front)] = now
+            t_all[scored & all_on & torch.isnan(t_all)] = now
+            front_only_steps += (scored & front_on & ~all_on).float()
+            for times, pair in ((tf_k, wb[:, :2].min(1).values), (tr_k, wb[:, 2:].min(1).values)):
+                hit = scored[:, None] & (pair[:, None] >= ks[None]) & torch.isnan(times)
+                times[hit] = now
+            contact = env.scene.sensors[course.sensor_cfg.name].data.current_contact_time.torch[
+                :, course.sensor_cfg.body_ids] > 0.0
+            jp = robot.data.joint_pos.torch[:, jids]
+            jv = robot.data.joint_vel.torch[:, jids]
+            dflt = robot.data.default_joint_pos.torch[:, jids]
+            legs = [9, 10, 13, 14]
+            feats = torch.stack([
+                jv[:, [11, 15]].abs().mean(1), jv[:, [11, 15]].mean(1), contact[:, 2:].float().mean(1),
+                (jp[:, legs] - dflt[:, legs]).abs().mean(1), actions[:, legs].abs().mean(1), actions[:, [11, 15]].mean(1),
+                jv[:, [3, 7]].mean(1), torch.rad2deg(torch.asin((-robot.data.projected_gravity_b.torch[:, 0]).clamp(-1, 1))),
+                robot.data.root_lin_vel_b.torch[:, 0], jv[:, legs].abs().mean(1),
+            ], dim=1)
+            for ref_i, k in enumerate(series_refs):
+                age = now - tf_k[:, k - 1]
+                live = scored & ~torch.isnan(age) & (age >= 0.0) & (age < n_bins * 0.5)
+                idx = live.nonzero().squeeze(1)
+                if idx.numel():
+                    b = (age[idx] / 0.5).long().clamp(0, n_bins - 1)
+                    series[ref_i][idx, b] += feats[idx]
+                    series_cnt[ref_i][idx, b] += 1.0
+            gravity = robot.data.projected_gravity_b.torch
+            cmd = command[:, :2]
+            cmd_speed = torch.linalg.norm(cmd, dim=1).clamp(min=0.1)
+            travel = (robot.data.root_lin_vel_b.torch[:, :2] * cmd).sum(1) / cmd_speed
+            for key, value in (
+                ("rear_min_hs", course.height_steps[:, 2:].min(1).values),
+                ("rear_contact", contact[:, 2:].float().mean(1)),
+                ("pitch", torch.asin((-gravity[:, 0]).clamp(-1, 1))),
+                ("radius", radius),
+                ("speed_ratio", travel / cmd_speed),
+                ("cmd_fwd", (command[:, 0] > 0.1).float()),
+                ("rear_best_min", wb[:, 2:].min(1).values),
+            ):
+                snap[key] = torch.where(scored, value, snap[key])
+            t_end = torch.where(scored, torch.full_like(t_end, now), t_end)
         surface = robot.data.body_pos_w.torch[:, course.asset_cfg.body_ids, 2] - WHEEL_RADIUS
         top_z = origin[:, 2] + origin[:, 2].abs()  # outer ring of the inverted pyramid (0 m)
         top = scored & torch.isnan(top_time) & ((surface.min(1).values - top_z) >= -0.03)
@@ -252,7 +321,9 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
             break
     return {"best": best, "fell": fell, "reach_time": reach_time, "flip_time": flip_time, "back_time": back_time,
             "top_time": top_time, "home_time": home_time, "turn_t0": turn_t0, "stamp": stamp,
-            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best, "seen": seen}
+            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best, "seen": seen, "trace": {"t_front": t_front, "t_all": t_all, "t_end": t_end, "snap": snap,
+                                       "front_only_steps": front_only_steps, "tf_k": tf_k, "tr_k": tr_k,
+                                       "series": series, "series_cnt": series_cnt, "series_refs": series_refs}}
 
 
 def _mean(values):
@@ -274,6 +345,67 @@ def _sampled_stats(r):
     out["pass_if_no_fwd"] = passed[~fwd].float().mean().item() if (~fwd).any() else float("nan")
     out["ep_with_back"] = seen[:, 1].float().mean().item()
     return out
+
+
+def _trace_stats(r):
+    import torch
+
+    t = r["trace"]
+    front = ~torch.isnan(t["t_front"])
+    allon = ~torch.isnan(t["t_all"])
+    stuck = front & ~allon
+    out = {"front_ring": front.float().mean().item(), "all_ring": allon.float().mean().item(),
+           "stuck_front_only": stuck.float().mean().item()}
+    gap = (t["t_all"] - t["t_front"])[allon]
+    out["front_to_all_s"] = gap.mean().item() if gap.numel() else float("nan")
+    out["front_t_mean"] = _mean(t["t_front"])
+    out["front_to_end_s"] = _mean((t["t_end"] - t["t_front"])[front])
+    per = []
+    for k in range(t["tf_k"].shape[1]):
+        reached = ~torch.isnan(t["tf_k"][:, k])
+        if reached.any():
+            lag = (t["tr_k"][:, k] - t["tf_k"][:, k])[reached & ~torch.isnan(t["tr_k"][:, k])]
+            per.append({"k": k + 1, "front": int(reached.sum()),
+                        "rear_never": round(float((reached & torch.isnan(t["tr_k"][:, k])).sum() / reached.sum()), 3),
+                        "lag_mean": round(lag.mean().item(), 2) if lag.numel() else None,
+                        "lag_p90": round(lag.quantile(0.9).item(), 2) if lag.numel() else None})
+    out["per_riser"] = per
+    if stuck.any():
+        snap = t["snap"]
+        out["stuck"] = {
+            "rear_hs_mean": snap["rear_min_hs"][stuck].mean().item(),
+            "rear_on_ring_frac": (snap["rear_min_hs"][stuck] >= 11).float().mean().item(),
+            "rear_contact": snap["rear_contact"][stuck].mean().item(),
+            "pitch_deg": math.degrees(snap["pitch"][stuck].mean().item()),
+            "radius": snap["radius"][stuck].mean().item(),
+            "travel_ratio": snap["speed_ratio"][stuck].mean().item(),
+            "cmd_fwd": snap["cmd_fwd"][stuck].mean().item(),
+            "stuck_seconds": (t["front_only_steps"][stuck] * 0.02).mean().item(),
+        }
+    return out
+
+
+def _series_table(r):
+    """Per-0.5 s feature means after the front pair reaches riser 5 (reference) / the ring, by outcome."""
+    import torch
+
+    t = r["trace"]
+    ring = t["tf_k"].shape[1]
+    ok_ring = ~torch.isnan(t["tf_k"][:, ring - 1]) & ~torch.isnan(t["tr_k"][:, ring - 1])
+    stuck_ring = ~torch.isnan(t["tf_k"][:, ring - 1]) & torch.isnan(t["tr_k"][:, ring - 1])
+    mid_ok = ~torch.isnan(t["tf_k"][:, 4]) & ~torch.isnan(t["tr_k"][:, 4])
+    groups = (("mid_riser5", 0, mid_ok), ("ring_ok", 1, ok_ring), ("ring_stuck", 1, stuck_ring))
+    tables = {}
+    for name, ref_i, mask in groups:
+        if not mask.any():
+            continue
+        total = t["series"][ref_i][mask]  # [m, bins, F]
+        cnt = t["series_cnt"][ref_i][mask].unsqueeze(-1)
+        per_env = total / cnt.clamp(min=1.0)
+        valid = (cnt > 0).float()
+        mean = (per_env * valid).sum(0) / valid.sum(0).clamp(min=1.0)
+        tables[name] = {"n": int(mask.sum()), "mean": mean.cpu(), "support": valid.sum(0).squeeze(-1).cpu()}
+    return tables
 
 
 def summarize(r, goal_steps):
@@ -300,6 +432,7 @@ def summarize(r, goal_steps):
         "causes": r["causes"],
         "course_best": r["course_best"].mean().item(),
         **_sampled_stats(r),
+        **({"trace": _trace_stats(r)} if "trace" in r and not torch.isnan(r["trace"]["t_end"]).all() else {}),
     }
 
 
@@ -339,7 +472,8 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
             level, height = level_for_height(terrain, column, geometry[0], height_cm / 100.0)
             for vx in args_cli.vx:
                 outcome = run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal,
-                                    args_cli.reverse_at, args_cli.turn_deg, args_cli.turn_at, args_cli.sampled)
+                                    args_cli.reverse_at, args_cli.turn_deg, args_cli.turn_at, args_cli.sampled,
+                                    args_cli.stochastic, args_cli.trace_top)
                 stats = summarize(outcome, goal)
                 row = {"checkpoint": checkpoint, "iteration": iteration, "terrain": args_cli.terrain,
                        "level": level, "height_cm": round(height * 100.0, 2), "vx": vx, **stats}
@@ -355,6 +489,19 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
                          f"pass|fwd {stats['pass_if_fwd']:.0%} pass|noFwd {stats['pass_if_no_fwd']:.0%}"
                          if "pass_course" in stats else "")
                       + (f" | causes {stats['causes']}" if stats["fall"] > 0 else ""))
+                if args_cli.trace_top and "trace" in stats:
+                    print(f"           trace: {json.dumps({k: v for k, v in stats['trace'].items() if k != 'per_riser'}, default=lambda v: round(v, 3))}")
+                    tables = _series_table(outcome)
+                    for name, tab in tables.items():
+                        print(f"           series [{name}] n={tab['n']}  (columns: seconds after the front pair reached the step)")
+                        print("             t     " + " ".join(f"{n[:11]:>11}" for n in SERIES_NAMES))
+                        for b in range(0, 16, 2):
+                            if tab["support"][b] < 2:
+                                continue
+                            print(f"             {b * 0.5:4.1f}  " + " ".join(f"{v:11.3f}" for v in tab["mean"][b].tolist()))
+                    for item in stats["trace"].get("per_riser", []):
+                        print(f"           riser {item['k']:>2}: front {item['front']:>3} rear_never {item['rear_never']:.3f} "
+                              f"lag mean {item['lag_mean']} p90 {item['lag_p90']}")
 
     print("\n=== summary: mean success per checkpoint (all heights x vx) ===")
     for path in dict.fromkeys(r["checkpoint"] for r in results):
