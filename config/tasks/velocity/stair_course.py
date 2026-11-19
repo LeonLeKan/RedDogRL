@@ -40,7 +40,7 @@ class StairStats:
         device = course.device
         self.ep = {k: torch.zeros(self.rows, device=device) for k in self.EPISODE_KEYS}
         self.step_row = {k: torch.zeros(self.rows, device=device) for k in self.STEP_KEYS}
-        self.dir_n = torch.zeros(2, device=device)  # [terrain going up, terrain going down]
+        self.dir_n = torch.zeros(2, device=device)  # index = (terrain going up): [down terrain, up terrain]
         self.dir_pass = torch.zeros(2, device=device)
         # [terrain dir, command type, (steps, stalled steps, summed travel ratio)]
         self.cmd_step = torch.zeros(2, 4, 3, device=device)
@@ -127,7 +127,7 @@ class StairStats:
             ):
                 out[f"Stair/{name}"] = ep[key].sum().item() / total
             out["Stair/best_mean"] = ep["best_sum"].sum().item() / total
-        for i, label in enumerate(("up", "down")):
+        for i, label in enumerate(("down", "up")):  # index = (direction > 0)
             if self.dir_n[i] > 0:
                 out[f"Stair/pass_rate_{label}_terrain"] = (self.dir_pass[i] / self.dir_n[i]).item()
 

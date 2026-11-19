@@ -53,6 +53,9 @@ parser.add_argument("--reverse_at", type=int, default=None,
 parser.add_argument("--turn_deg", type=float, default=None,
                     help="Stop and turn in place by this angle [deg] (heading controller), then resume vx.")
 parser.add_argument("--turn_at", type=int, default=0, help="Riser the base must reach before the turn starts (0 = at start).")
+parser.add_argument("--sampled", action="store_true",
+                    help="Use the training command distribution (resampled every 10 s) instead of a fixed vx; "
+                         "reports pass rate by which command types the episode contained.")
 parser.add_argument("--obs_noise", action="store_true",
                     help="Keep the training observation noise (default off, so results stay comparable with clean runs).")
 parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
@@ -122,7 +125,7 @@ def load_actor(train_cfg, checkpoint: str, device):
     return actor.to(device).eval(), state.get("iteration", "?")
 
 
-def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0):
+def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0, sampled=False):
     """One full first episode on every env; returns per-env tensors."""
     import torch
 
@@ -147,15 +150,17 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
     command_term.yaw_rate_timer[:] = 0.0
     command_term.filtered_yaw_rate[:] = 0.0
     command_term.is_standing_env[:] = False
-    command[:, 0] = vx
-    command[:, 1] = 0.0
+    if not sampled:
+        command[:, 0] = vx
+        command[:, 1] = 0.0
 
     env.reset()
     # Reset computed the first observation before our command was applied; rebuild it.
     command_term.heading_target[:] = command_term.heading_unwrapped
     command_term._update_command()
-    command[:, 0] = vx
-    command[:, 1] = 0.0
+    if not sampled:
+        command[:, 0] = vx
+        command[:, 1] = 0.0
     obs = env.observation_manager.compute(update_history=True)
 
     robot = env.scene["robot"]
@@ -178,6 +183,7 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
     from config.red_dog_cfg import WHEEL_RADIUS
 
     causes = {}
+    seen = torch.zeros(n, 4, dtype=torch.bool, device=env.device)  # command types met in the episode
     course_best = torch.zeros(n, device=env.device)
     max_steps = int(env.max_episode_length) + 2
     for step in range(max_steps):
@@ -225,7 +231,10 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
             move_delay[moved] = now - stamp[moved]
             late = scored & ~torch.isnan(stamp) & torch.isnan(dist5) & (now - stamp >= 5.0)
             dist5[late] = torch.linalg.norm(pos[late, :2] - start_xy[late], dim=1)
-        command[:, 0] = vx_now
+        if sampled:
+            seen[scored, course.command_type()[scored]] = True
+        else:
+            command[:, 0] = vx_now
 
         surface = robot.data.body_pos_w.torch[:, course.asset_cfg.body_ids, 2] - WHEEL_RADIUS
         top_z = origin[:, 2] + origin[:, 2].abs()  # outer ring of the inverted pyramid (0 m)
@@ -243,7 +252,7 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
             break
     return {"best": best, "fell": fell, "reach_time": reach_time, "flip_time": flip_time, "back_time": back_time,
             "top_time": top_time, "home_time": home_time, "turn_t0": turn_t0, "stamp": stamp,
-            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best}
+            "move_delay": move_delay, "dist5": dist5, "align_err": align_err, "causes": causes, "course_best": course_best, "seen": seen}
 
 
 def _mean(values):
@@ -251,6 +260,20 @@ def _mean(values):
 
     values = values[~torch.isnan(values)]
     return values.mean().item() if values.numel() else float("nan")
+
+
+def _sampled_stats(r):
+    """Pass rate under sampled commands, split by whether the episode contained a forward command."""
+    seen = r["seen"]
+    if not seen.any():
+        return {}
+    passed = r["course_best"] >= 11.0  # the curriculum's requirement for the upper rows
+    fwd = seen[:, 0]
+    out = {"pass_course": passed.float().mean().item(), "ep_with_fwd": fwd.float().mean().item()}
+    out["pass_if_fwd"] = passed[fwd].float().mean().item() if fwd.any() else float("nan")
+    out["pass_if_no_fwd"] = passed[~fwd].float().mean().item() if (~fwd).any() else float("nan")
+    out["ep_with_back"] = seen[:, 1].float().mean().item()
+    return out
 
 
 def summarize(r, goal_steps):
@@ -276,6 +299,7 @@ def summarize(r, goal_steps):
         "dist5": _mean(r["dist5"]),
         "causes": r["causes"],
         "course_best": r["course_best"].mean().item(),
+        **_sampled_stats(r),
     }
 
 
@@ -294,7 +318,8 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
     env = gym.make(task_name, cfg=env_cfg).unwrapped
     command_term = env.command_manager.get_term("base_velocity")
     # Keep our fixed command across resets instead of sampling a new one.
-    command_term._resample_command = lambda env_ids: None
+    if not args_cli.sampled:
+        command_term._resample_command = lambda env_ids: None
 
     terrain = env.scene.terrain
     generator = terrain.cfg.terrain_generator
@@ -314,7 +339,7 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
             level, height = level_for_height(terrain, column, geometry[0], height_cm / 100.0)
             for vx in args_cli.vx:
                 outcome = run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal,
-                                    args_cli.reverse_at, args_cli.turn_deg, args_cli.turn_at)
+                                    args_cli.reverse_at, args_cli.turn_deg, args_cli.turn_at, args_cli.sampled)
                 stats = summarize(outcome, goal)
                 row = {"checkpoint": checkpoint, "iteration": iteration, "terrain": args_cli.terrain,
                        "level": level, "height_cm": round(height * 100.0, 2), "vx": vx, **stats}
@@ -326,6 +351,9 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
                       + (f" | turned {stats['turned']:.0%} err {stats['turn_err']:.2f}rad moved0.3m {stats['moved']:.0%} "
                          f"delay {stats['move_delay']:.2f}s dist5s {stats['dist5']:.2f}m"
                          if args_cli.turn_deg is not None else "")
+                      + (f" | pass11 {stats['pass_course']:.0%} withFwd {stats['ep_with_fwd']:.0%} "
+                         f"pass|fwd {stats['pass_if_fwd']:.0%} pass|noFwd {stats['pass_if_no_fwd']:.0%}"
+                         if "pass_course" in stats else "")
                       + (f" | causes {stats['causes']}" if stats["fall"] > 0 else ""))
 
     print("\n=== summary: mean success per checkpoint (all heights x vx) ===")
