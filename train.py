@@ -26,6 +26,10 @@ import red_dog_utils as utils
 parser = argparse.ArgumentParser(description="Train the redDog HIM-59 policy.")
 utils.add_args(parser)
 add_launcher_args(parser)
+parser.add_argument("--stair_max_level", type=int, default=None,
+                    help="Cap the terrain curriculum at this row (experiment only; default 9).")
+parser.add_argument("--stair_command_mix", type=float, nargs=3, default=None, metavar=("FWD", "BACK", "LAT"),
+                    help="Override the stair command shares (forward backward lateral; turn gets the rest).")
 args_cli = parser.parse_args()
 
 
@@ -177,6 +181,13 @@ if __name__ == "__main__":
         if args_cli.max_iterations is not None:
             train_cfg.max_iterations = args_cli.max_iterations
         env_cfg.seed = train_cfg.seed
+        if args_cli.stair_max_level is not None:
+            env_cfg.curriculum.terrain_levels.params["max_level"] = args_cli.stair_max_level
+        if args_cli.stair_command_mix is not None:
+            fwd, back, lat = args_cli.stair_command_mix
+            assert fwd + back + lat <= 1.0 + 1e-6, "stair command shares must sum to <= 1"
+            cmd_cfg = env_cfg.commands.base_velocity
+            cmd_cfg.stair_forward_frac, cmd_cfg.stair_backward_frac, cmd_cfg.stair_lateral_frac = fwd, back, lat
 
         if args_cli.checkpoint is not None:
             checkpoint = utils.resolve_checkpoint(args_cli.checkpoint, train_cfg.experiment_name)

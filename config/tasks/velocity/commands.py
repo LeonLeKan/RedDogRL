@@ -292,10 +292,13 @@ class RedDogVelocityCommand(CommandTerm):
             stair_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_forward_speed)
             stair_back_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_backward_speed)
             stair_side_speed = torch.empty(n, device=self.device).uniform_(*cfg.stair_lateral_speed)
-            forward = stair & (draw < 0.40)
-            backward = stair & (draw >= 0.40) & (draw < 0.60)
-            lateral = stair & (draw >= 0.60) & (draw < 0.80)
-            turn = stair & (draw >= 0.80)
+            edge_fwd = cfg.stair_forward_frac
+            edge_back = edge_fwd + cfg.stair_backward_frac
+            edge_lat = edge_back + cfg.stair_lateral_frac
+            forward = stair & (draw < edge_fwd)
+            backward = stair & (draw >= edge_fwd) & (draw < edge_back)
+            lateral = stair & (draw >= edge_back) & (draw < edge_lat)
+            turn = stair & (draw >= edge_lat)
             vx = torch.where(forward, stair_speed, vx)
             vy = torch.where(forward, torch.zeros_like(vy), vy)
             yaw_rate = torch.where(forward, torch.zeros_like(yaw_rate), yaw_rate)
@@ -380,6 +383,10 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
     backward_speed_limit: float = 2.0
     # Stair-specific commands.  Forward and backward use the same speed range.
+    # Share of stair-env command samples; the remainder is turning.  Defaults = 40/20/20/20.
+    stair_forward_frac: float = 0.40
+    stair_backward_frac: float = 0.20
+    stair_lateral_frac: float = 0.20
     stair_forward_speed: tuple[float, float] = (0.5, 2.0)
     stair_backward_speed: tuple[float, float] = (0.5, 2.0)
     stair_lateral_speed: tuple[float, float] = (0.15, 0.20)
