@@ -283,7 +283,7 @@ class RedDogVelocityCommand(CommandTerm):
             yaw_rate = torch.where(mask_combined, side * mag, yaw_rate)
 
         # Stair environments get a stair-specific command: no stop bucket,
-        # 40% forward / 20% backward / 20% lateral / 20% turn.  Backward is needed
+        # 40% forward / 40% backward / 0% lateral / 20% turn.  Backward is needed
         # because deployment and play can reverse onto a flight; without it the policy
         # never sees a negative vx while the wheels are on steps.
         stair = category == STAIRS
@@ -383,10 +383,12 @@ class RedDogVelocityCommandCfg(CommandTermCfg):
     combined_yaw_rate: tuple[float, float] = (0.1, 0.5)
     backward_speed_limit: float = 2.0
     # Stair-specific commands.  Forward and backward use the same speed range.
-    # Share of stair-env command samples; the remainder is turning.  Defaults = 40/20/20/20.
+    # Share of stair-env command samples; the remainder is turning.  Forward and backward are
+    # equal (the robot is front/back symmetric).  Lateral is off on stairs: the wheels only roll
+    # along x, the centre platform is ~1 m wide, and 10k iterations never moved it (travel ratio 0.03).
     stair_forward_frac: float = 0.40
-    stair_backward_frac: float = 0.20
-    stair_lateral_frac: float = 0.20
+    stair_backward_frac: float = 0.40
+    stair_lateral_frac: float = 0.0
     stair_forward_speed: tuple[float, float] = (0.5, 2.0)
     stair_backward_speed: tuple[float, float] = (0.5, 2.0)
     stair_lateral_speed: tuple[float, float] = (0.15, 0.20)

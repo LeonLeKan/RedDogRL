@@ -116,7 +116,7 @@ target encoder 和 prototype 只在训练时使用。
 - 指令缩放 `(2, 2, 1.0)`，omega `0.25`，dq `0.05`；heading 模式，stiffness 1.0，clamp ±0.8。
 - 横移：纯横移 20%，下限 flat 0.2 / stairs 0.12 / rough 0.15；组合桶 5% 同时给 vx+vy；
   vy 上限 flat 0.4 / stairs 0.2 / rough 0.3 m/s（K204 键盘上限），组合桶 `vx≥1.0` 时 `vy=0`。
-- 楼梯：40% 前进 0.5–2.0 m/s、20% 后退 0.5–2.0 m/s、20% 横移 ±0.15–0.2、20% 转向 ±0.3 rad/s，不采 stop；
+- 楼梯：40% 前进 0.5–2.0 m/s、40% 后退 0.5–2.0 m/s、0% 横移、20% 转向 ±0.3 rad/s，不采 stop；
   楼梯上 pitch 可跟台阶俯仰（±0.40 rad 内不罚），另有 `stair_pitch_posture` 引导。
 - 台阶验收：2.0 m/s、20 cm，直楼梯 10 级；10 cm 只作诊断对照。
 - 平地直行：`flat_straight_stance` 约束四轮轮心相对机身的 xy，防前后腿内收、轴距缩短。

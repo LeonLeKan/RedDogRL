@@ -55,7 +55,7 @@
 | §3.3 | ONNX 只含 encoder+actor | `export_onnx.py` | 一致 |
 | §4.1 | 4096 env、8×8/10×20/border 20、contact history 3/update 0.005、scanner 187/9、PhysX iter 4/1、patch 10×2^15 | `env_cfg.py` | 一致 |
 | §4.2 | flat 0.15–0.2；上下台阶各 0.2–0.25；boxes 0.1；rough 0.1–0.2；slopes 0.1；0.05–0.20/0.30；max_init 0–1；stair course | `env_cfg.py` | 比例 0.18/0.21/0.21/0.10/0.15/0.10；`required_stair_steps=(3,4,6,7,8,11,11,11,11,11)` |
-| §4.3 | 七类桶 10/15/20/15/20/15/5；10 s；vx 限速 2.0/2.0/2.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，\|vx\|≥1.0 时 vy=0；yaw rate 0.1–0.8 保持 1–2.5 s；0.5 Hz 低通 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；目标积分、松键锁存与 K204 对齐；stairs 40/20/20/20，含后退 0.5–2.0 和横移 0.15–0.2 |
+| §4.3 | 七类桶 10/15/20/15/20/15/5；10 s；vx 限速 2.0/2.0/2.0，vy 0.4/0.2/0.3；组合桶同时给 vx+vy，\|vx\|≥1.0 时 vy=0；yaw rate 0.1–0.8 保持 1–2.5 s；0.5 Hz 低通 | `commands.py` | 一致；桶比例在 cfg 里校验和为 1；停车桶每步清零，原地转保留 `wz`；目标积分、松键锁存与 K204 对齐；stairs 40/40/0/20（前进/后退/横移/转向），前进和后退均 0.5–2.0，台阶上不采横移 |
 | §4.4 | 奖励表 | `env_cfg.RewardsCfg`、`mdp.py` | `wheel_contact` 只平地；楼梯 `supported_stair_progress=0.5`、`stair_rear_lift=+0.25`、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`、`stair_pitch_posture=+0.5`；`feet_air_time` 只 flat 转向/横移；`feet_clearance` 关闭；`flat_straight_stance`（-0.5，平地直行）；`terrain_orientation_l2` 在 stairs 放开 pitch |
 | §4.5 | timeout 20 s；bad orientation 44°+0.05 s；low height scanner 0.18–0.20+0.1 s；base contact >0.15 s；leg link 不终止；出界 time_out | `env_cfg.TerminationsCfg`、`mdp.py` | 一致 |
 | §4.6 | DR 表 | `env_cfg.EventCfg` | 除“第二阶段”的 motor strength/kp-kd 外均实现；见 §3 |
@@ -97,5 +97,5 @@
 - ONNX：导出图 IO 为 `[batch,354]→[batch,16]`；ONNXRuntime 与 torch 前向 max diff ≈ 1.5e-7。
 - 本轮楼梯落脚改造按用户要求未跑仿真冒烟；只做了 `py_compile`、配置实例化和指令/课程静态检查，训练验证留到下一轮。
 - 5600 轮后的站姿/台阶姿态改动按用户要求未跑仿真；只做了默认轮心几何、奖励项实例化、stance/pitch 数值检查，以及 2.0 m/s 楼梯指令范围检查。
-- 本轮倒车/横移/20 cm 改动：桶比例和为 1；楼梯桶含 40% 前进、20% 后退、20% 横移、20% 转向；前进/后退均可采到 2.0 m/s；纯横移下限大于 0；两处台阶 `step_height_range` 均为 0.05–0.20；rough/flat env cfg 实例化通过。
+- 本轮倒车/横移/20 cm 改动：桶比例和为 1；楼梯桶（此后改为 40% 前进、40% 后退、0% 横移、20% 转向，见 4.3 行）；前进/后退均可采到 2.0 m/s；纯横移下限大于 0；两处台阶 `step_height_range` 均为 0.05–0.20；rough/flat env cfg 实例化通过。
 - 楼梯几何复核：`stair_course.py` 按 IsaacLab 的 0.5 m 楼梯边界、1.5 m 中心平台和 0.3 m 踏面重算，8 m 地块得到 10 级台阶、级数 10；平台半宽按 `(地形 − 2×边框 − 2×级数×踏面)/2` 为 0.5 m（`platform_width` 只决定级数）。台阶高度不能按 `row/(rows-1)` 线性插值：IsaacLab 每个地形格的难度是 `(row+η)/rows`，η 随机，所以高度从 env 原点 z 反推为 `|origin_z|/(级数+1)`。此前这两处假设都错（平台半宽按 0.75 m、高度按线性插值），导致部分地形列上 `best` 被严重低估、课程晋级被卡住；误用整块地形尺寸则只会得到 2 级台阶。

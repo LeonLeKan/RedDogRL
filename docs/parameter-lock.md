@@ -79,7 +79,7 @@
 - 后退：直行/组合桶各一半负 vx；台阶另加 20% 负 vx 桶；前进/后退上限均 **2.0 m/s**，再受地形 cap；精度/高速桶只前进。
 - `track_ang_vel_z_exp` 权重 3.0，active yaw-rate std 0.15；**零指令 `|wz|<0.05` 且 `|vy|≤0.1` 时 std 0.1**（停车/直行抗漂移）。
 - 横移：纯横移 **20%**；上限 flat 0.4 / stairs 0.2 / rough 0.3，纯横移下限 flat 0.2 / stairs 0.12 / rough 0.15；组合桶 5% 同时给 vx+vy，vx≥1.0 时 vy=0。上限不超 K204 键盘 0.2×2.0=0.4。
-- 楼梯：40% 前进 **0.5–2.0 m/s**、20% 后退 **0.5–2.0 m/s**、20% 横移 ±0.15–0.2、20% 转向（vx 0.3、yaw ±0.3 rad/s），不采 stop。
+- 楼梯：40% 前进 **0.5–2.0 m/s**、40% 后退 **0.5–2.0 m/s**、0% 横移（台阶上轮子只能沿 x 滚动、中心平台约 1 m，1 万轮训练位移比仅 0.03）、20% 转向（vx 0.3、yaw ±0.3 rad/s），不采 stop。前进/后退按结构对称取等比例；可用 `train.py --stair_command_mix` 临时覆盖。
 - 平地直行站姿：`flat_straight_stance` weight -0.5，`|vx|>0.5 && |vy|<0.1 && |wz|<0.1`、只 flat；四轮轮心相对机身的 xy 与默认位姿（±0.281822 / ±0.206179）比较，deadband 0.03、误差尺度 0.05。
 - 楼梯姿态：`terrain_orientation_l2` weight -30；flat 压 pitch/roll；stairs 只压 roll，pitch 在 ±0.40 rad 内不罚、超出 ×0.25；`stair_pitch_posture=+0.5`，按前/后轮台阶高度差跟踪 pitch（相邻台阶约 `atan(step_height/0.5636)`），横移/转向不要求。
 - 楼梯落脚：`supported_stair_progress=0.5`（每个轮子首次落到更高台阶，四轮平均后再乘权重）、`stair_rear_lift=0.25`（只上行前进、前轮已在外圈平台、后轮站在最后一级台阶时，奖励后轮向平台升高的势函数变化量；抬起再放下总和为零）、`stair_stall=-0.5`、`wheel_contact_loss=-0.2`（只楼梯，带一步接触滞回）。台阶前进**不使用** `feet_air_time`/`feet_clearance`。

@@ -4,3 +4,6 @@ logs/
 exported/
 assets/redDog/usd/
 *.onnx
+
+# redirected stdout of training/eval runs started from the repo root
+/*.log
