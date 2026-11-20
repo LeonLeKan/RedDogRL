@@ -70,6 +70,8 @@ parser.add_argument("--trace_top", action="store_true",
                          "envs whose front wheels are on the ring but a rear wheel is not.")
 parser.add_argument("--friction", type=float, default=None,
                     help="Fix static/dynamic friction of every body to this value (default: training randomisation 0.35-1.5).")
+parser.add_argument("--trace_path", action="store_true",
+                    help="Print a once-per-second trajectory summary (position, speed, contacts, per-wheel progress).")
 parser.add_argument("--obs_noise", action="store_true",
                     help="Keep the training observation noise (default off, so results stay comparable with clean runs).")
 parser.add_argument("--disturb", action="store_true", help="Keep push / external-force events.")
@@ -139,7 +141,7 @@ def load_actor(train_cfg, checkpoint: str, device):
     return actor.to(device).eval(), state.get("iteration", "?")
 
 
-def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0, sampled=False, stochastic=False, trace=False):
+def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps, reverse_at=None, turn_deg=None, turn_at=0, sampled=False, stochastic=False, trace=False, trace_path=False):
     """One full first episode on every env; returns per-env tensors."""
     import torch
 
@@ -272,6 +274,22 @@ def run_trial(env, actor, geometry, terrain_name, column, level, vx, goal_steps,
         else:
             command[:, 0] = vx_now
 
+        if trace_path and step % 50 == 0 and step <= 600:
+            ct = env.scene.sensors[course.sensor_cfg.name].data.current_contact_time.torch[:, course.sensor_cfg.body_ids] > 0.0
+            wp = robot.data.body_pos_w.torch[:, course.asset_cfg.body_ids, :]
+            rel_x = (wp[:, :, 0] - origin[:, None, 0])  # world x relative to tile centre, per wheel
+            base_x = (pos[:, 0] - origin[:, 0])
+            a = scored
+            if a.any():
+                prog = course.progress_reward[a].mean().item()
+                print(f"      t={step * env.step_dt:5.1f}s alive={int(a.sum()):3d} base_x={base_x[a].mean():+.2f} "
+                      f"vx_b={robot.data.root_lin_vel_b.torch[a, 0].mean():+.2f} cmd={command[a, 0].mean():+.2f} "
+                      f"contact(fl,fr,hl,hr)={[round(v, 2) for v in ct[a].float().mean(0).tolist()]} "
+                      f"wheel_x(hl,hr)={[round(v, 2) for v in rel_x[a][:, 2:].mean(0).tolist()]} "
+                      f"wheel_best={[round(v, 1) for v in course.wheel_best[a].mean(0).tolist()]} "
+                      f"hs={[round(v, 1) for v in course.height_steps[a].mean(0).tolist()]} "
+                      f"pitch={torch.rad2deg(torch.asin((-robot.data.projected_gravity_b.torch[a, 0]).clamp(-1, 1))).mean():+.0f} "
+                      f"prog={prog:.3f} stall={course.stall_penalty()[a].mean():.2f}")
         lift_now = course.rear_lift
         lift_sum += torch.where(scored, lift_now * env.step_dt, torch.zeros_like(lift_now))
         lift_steps += (scored & (lift_now != 0)).float()
@@ -563,7 +581,7 @@ def main(task_name: str, env_cfg, train_cfg) -> None:
             for vx in args_cli.vx:
                 outcome = run_trial(env, actor, geometry, args_cli.terrain, column, level, vx, goal,
                                     args_cli.reverse_at, args_cli.turn_deg, args_cli.turn_at, args_cli.sampled,
-                                    args_cli.stochastic, args_cli.trace_top)
+                                    args_cli.stochastic, args_cli.trace_top, args_cli.trace_path)
                 stats = summarize(outcome, goal)
                 row = {"checkpoint": checkpoint, "iteration": iteration, "terrain": args_cli.terrain,
                        "level": level, "height_cm": round(height * 100.0, 2), "vx": vx, **stats}
