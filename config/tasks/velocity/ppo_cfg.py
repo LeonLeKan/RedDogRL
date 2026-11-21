@@ -9,6 +9,29 @@ from isaaclab.utils import configclass
 
 
 @configclass
+class AmpCfg:
+    """Adversarial motion prior for turn / lateral gaits (amp.py, enabled by train.py --amp)."""
+
+    dataset_dir: str = "assets/redDog/datasets"
+    clips: tuple[str, ...] = ("trot_left", "trot_right", "yaw_left", "yaw_right")
+    mirror: bool = True
+    std_floor: float = 0.05
+    hidden_dims: tuple[int, ...] = (1024, 512, 256)
+    learning_rate: float = 2.0e-4
+    batch_size: int = 4096
+    updates_per_iter: int = 20
+    buffer_size: int = 262144
+    min_buffer: int = 8192
+    grad_penalty: float = 10.0
+    logit_decay: float = 1.0e-2
+    input_noise: float = 0.0
+    # style reward weight, ramped linearly from 0 over warmup_iters after training starts
+    reward_weight: float = 2.0
+    warmup_iters: int = 300
+    wheel_slip_weight: float = -0.5
+
+
+@configclass
 class RedDogPpoCfg:
     seed: int = 42
     device: str = "cuda:0"
@@ -53,6 +76,8 @@ class RedDogPpoCfg:
     # Estimator
     estimator_learning_rate: float = 1.0e-3
     estimator_max_grad_norm: float = 10.0
+
+    amp: AmpCfg = AmpCfg()
 
 
 @configclass

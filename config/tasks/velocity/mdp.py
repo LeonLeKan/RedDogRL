@@ -29,10 +29,13 @@ from config.red_dog_cfg import (
     DEFAULT_WHEEL_XY,
     DOF_VEL_SCALE,
     JOINT_NAMES,
+    LEG_JOINT_NAMES,
     OBS_FRAME_DIM,
     OBS_HISTORY,
     OMEGA_SCALE,
     PHASE_CYCLE_TIME,
+    WHEEL_BODY_NAMES,
+    WHEEL_RADIUS,
     WHEELBASE,
 )
 
@@ -980,3 +983,100 @@ def push_robot(env, env_ids, velocity_range: tuple[float, float] = (0.5, 1.0), a
     sign = torch.where(torch.rand(n, 2, device=env.device) < 0.5, -1.0, 1.0)
     velocity[:, :2] += magnitude * sign
     asset.write_root_velocity_to_sim_index(root_velocity=velocity, env_ids=env_ids)
+
+
+# ------------------------------------------------------------------------------------------------
+# AMP (see amp.py for the feature layout)
+# ------------------------------------------------------------------------------------------------
+
+
+def _amp_cache(env) -> dict:
+    cache = getattr(env, "_reddog_amp_cache", None)
+    if cache is None:
+        asset: Articulation = env.scene["robot"]
+        leg_ids, _ = asset.find_joints(LEG_JOINT_NAMES, preserve_order=True)
+        wheel_ids, _ = asset.find_bodies(WHEEL_BODY_NAMES, preserve_order=True)
+        cache = {"leg_ids": leg_ids, "wheel_ids": wheel_ids}
+        env._reddog_amp_cache = cache
+    return cache
+
+
+def amp_obs(env) -> torch.Tensor:
+    """The 57-D AMP frame: leg joints, base velocities, gravity and wheel-centre kinematics."""
+    cache = _amp_cache(env)
+    asset: Articulation = env.scene["robot"]
+    root_quat = asset.data.root_quat_w.torch
+    root_pos = asset.data.root_pos_w.torch
+    lin_vel_b = asset.data.root_lin_vel_b.torch
+    ang_vel_b = asset.data.root_ang_vel_b.torch
+
+    wheel_ids = cache["wheel_ids"]
+    quat = root_quat[:, None, :].expand(-1, len(wheel_ids), -1)
+    wheel_pos_b = quat_apply_inverse(quat, asset.data.body_pos_w.torch[:, wheel_ids] - root_pos[:, None, :])
+    wheel_rel_vel_w = asset.data.body_lin_vel_w.torch[:, wheel_ids] - asset.data.root_lin_vel_w.torch[:, None, :]
+    # d/dt of the base-frame position (what the dataset stores): R^T (v - v_root) - w x p.
+    wheel_vel_b = quat_apply_inverse(quat, wheel_rel_vel_w) - torch.cross(
+        ang_vel_b[:, None, :].expand_as(wheel_pos_b), wheel_pos_b, dim=-1
+    )
+
+    return torch.cat(
+        [
+            asset.data.joint_pos.torch[:, cache["leg_ids"]],
+            asset.data.joint_vel.torch[:, cache["leg_ids"]],
+            lin_vel_b,
+            ang_vel_b,
+            asset.data.projected_gravity_b.torch,
+            wheel_pos_b.reshape(env.num_envs, 12),
+            wheel_vel_b.reshape(env.num_envs, 12),
+        ],
+        dim=1,
+    )
+
+
+def amp_gate(
+    env,
+    command_name: str = "base_velocity",
+    lin_max: float = 0.3,
+    side_min: float = 0.05,
+    yaw_min: float = 0.1,
+) -> torch.Tensor:
+    """Envs whose command is a turn / lateral step on flat tiles (the only ones AMP covers).
+
+    Forward/backward driving stays wheel-rolling, stopping has no clean reference (the standing
+    clip is 5.6 cm lower than the K204 stance) and stairs keep their own reward set.
+    """
+    command = env.command_manager.get_command(command_name)
+    moving = (torch.abs(command[:, 1]) > side_min) | (torch.abs(command[:, 2]) > yaw_min)
+    return moving & (torch.abs(command[:, 0]) < lin_max) & (_terrain_category(env) == FLAT)
+
+
+def wheel_contact_slip(
+    env,
+    command_name: str,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg,
+    deadband: float = 0.05,
+    cap: float = 1.0,
+) -> torch.Tensor:
+    """Ground speed of the contact point of each loaded wheel, for turn / lateral commands.
+
+    A wheel that is planted (stepping gait) or rolling without slip has zero contact-point
+    speed; a wheel dragged sideways while the base shuffles does not.  The contact point is the
+    lowest point of the wheel, so the link angular velocity (which includes the spin) enters.
+    """
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    loaded = contact_sensor.data.net_forces_w_history.torch[:, :, sensor_cfg.body_ids, :].norm(dim=-1).max(dim=1)[0] > 1.0
+    speed = wheel_contact_point_speed(env, asset_cfg)
+    slip = torch.clamp(speed - deadband, min=0.0, max=cap)
+    return torch.sum(slip * loaded, dim=1) * amp_gate(env, command_name).float()
+
+
+def wheel_contact_point_speed(env, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Horizontal speed of the lowest point of each wheel, shape (num_envs, 4)."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    v = asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids]
+    w = asset.data.body_ang_vel_w.torch[:, asset_cfg.body_ids]
+    # w x (0, 0, -r) = (-r * wy, r * wx, 0)
+    vx = v[..., 0] - WHEEL_RADIUS * w[..., 1]
+    vy = v[..., 1] + WHEEL_RADIUS * w[..., 0]
+    return torch.sqrt(vx * vx + vy * vy)

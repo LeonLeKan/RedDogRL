@@ -208,8 +208,19 @@ class ObservationsCfg:
             self.enable_corruption = False
             self.concatenate_terms = True
 
+    @configclass
+    class AmpCfg(ObsGroup):
+        """57-D AMP frame (amp.py); only read by the AMP trainer, never by the policy."""
+
+        frame = ObsTerm(func=mdp.amp_obs)
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+
     policy: PolicyCfg = PolicyCfg()
     critic: CriticCfg = CriticCfg()
+    amp: AmpCfg = AmpCfg()
 
 
 @configclass
@@ -428,6 +439,17 @@ class RewardsCfg:
             "yaw_threshold": 0.1,
             "side_threshold": 0.1,
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+        },
+    )
+    # Turn / lateral on flat tiles: contact-point speed of loaded wheels.  Weight 0 (term removed)
+    # unless train.py --amp sets it; the AMP discriminator never sees the wheels.
+    wheel_contact_slip = RewTerm(
+        func=mdp.wheel_contact_slip,
+        weight=0.0,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=WHEEL_BODY_NAMES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=WHEEL_BODY_NAMES, preserve_order=True),
         },
     )
     feet_stumble = RewTerm(

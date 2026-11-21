@@ -30,6 +30,14 @@ parser.add_argument("--stair_max_level", type=int, default=None,
                     help="Cap the terrain curriculum at this row (experiment only; default 9).")
 parser.add_argument("--stair_command_mix", type=float, nargs=3, default=None, metavar=("FWD", "BACK", "LAT"),
                     help="Override the stair command shares (forward backward lateral; turn gets the rest).")
+parser.add_argument("--amp", action="store_true",
+                    help="Enable the AMP style reward for turn / lateral commands on flat tiles (amp.py).")
+parser.add_argument("--amp_weight", type=float, default=None, help="Override the final AMP style reward weight.")
+parser.add_argument("--amp_warmup", type=int, default=None, help="Override the AMP reward ramp length [iterations].")
+parser.add_argument("--amp_clips", nargs="+", default=None, help="Reference clip names under assets/redDog/datasets.")
+parser.add_argument("--wheel_slip_weight", type=float, default=None, help="Override the wheel contact-slip reward weight.")
+parser.add_argument("--amp_gait_scale", type=float, default=1.0,
+                    help="Multiply the hand-written turn/lateral gait rewards (air time, rotation gait, feet slide).")
 args_cli = parser.parse_args()
 
 
@@ -69,6 +77,14 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
     )
     ppo = HimPPO(actor, critic, train_cfg, device=env.device)
 
+    amp = None
+    if args_cli.amp:
+        from amp import AmpTrainer
+        from config.tasks.velocity.mdp import amp_gate
+
+        amp = AmpTrainer(train_cfg.amp, os.path.join(PROJECT_ROOT, train_cfg.amp.dataset_dir), env.device)
+        print(f"[INFO] AMP: {amp.expert.shape[0]} reference transitions from {amp.clip_names}")
+
     start_iteration = 0
     if args_cli.checkpoint is not None:
         checkpoint = utils.resolve_checkpoint(args_cli.checkpoint, train_cfg.experiment_name)
@@ -82,6 +98,9 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
             for group in ppo.actor.estimator.optimizer.param_groups:
                 group["lr"] = args_cli.learning_rate
         start_iteration = int(state.get("iteration", -1)) + 1
+        if amp is not None and "amp" in state:
+            amp.load_state_dict(state["amp"])
+            print("[INFO] AMP discriminator restored from checkpoint")
 
     writer = read_log_dir(log_dir)
     os.makedirs(log_dir, exist_ok=True)
@@ -93,16 +112,31 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
         start = time.time()
         rollout_reward = torch.zeros(env.num_envs, device=env.device)
         log_info = {}
+        amp_style_sum = amp_gate_sum = 0.0
+        amp_weight = 0.0
+        if amp is not None:
+            ramp = min(1.0, (iteration - start_iteration + 1) / max(train_cfg.amp.warmup_iters, 1))
+            amp_weight = train_cfg.amp.reward_weight * ramp
         for _ in range(train_cfg.num_steps_per_env):
+            if amp is not None:
+                amp_prev = obs["amp"]
+                gate = amp_gate(env)
             actions = ppo.act(obs)
             obs, rewards, terminated, time_outs, extras = env.step(actions)
             has_reset = bool((terminated | time_outs).any())
             next_obs = extras["final_obs"] if has_reset and "final_obs" in extras else obs
+            if amp is not None:
+                style = amp.style_reward(amp_prev, next_obs["amp"])
+                rewards = rewards + amp_weight * gate.float() * style
+                amp.collect(amp_prev, next_obs["amp"], gate)
+                amp_style_sum += (style * gate).sum().item()
+                amp_gate_sum += gate.sum().item()
             ppo.process_env_step(next_obs, rewards, terminated, time_outs)
             rollout_reward += rewards
             if has_reset and extras.get("log"):
                 log_info = extras["log"]
         collect_time = time.time() - start
+        amp_stats = amp.update() if amp is not None else None
 
         ppo.compute_returns(obs)
         start = time.time()
@@ -121,6 +155,16 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
             f"logstd {losses['log_std_min']:.2f}..{losses['log_std_max']:.2f} | "
             f"lr {losses['learning_rate']:.2e} | collect {collect_time:.1f}s learn {learn_time:.1f}s"
         )
+
+        if amp_stats is not None:
+            gated = amp_gate_sum / (train_cfg.num_steps_per_env * env.num_envs)
+            style_mean = amp_style_sum / max(amp_gate_sum, 1.0)
+            print(
+                f"        amp: w {amp_weight:.2f} | gated {gated:.2f} | style {style_mean:.3f} | "
+                f"D exp {amp_stats.expert_score:+.2f} pol {amp_stats.policy_score:+.2f} | "
+                f"acc exp {amp_stats.expert_acc:.2f} pol {amp_stats.policy_acc:.2f} | "
+                f"loss {amp_stats.loss:.3f} gp {amp_stats.grad_pen:.3f} | buf {amp.count}"
+            )
 
         if stair_stats.get("Stair/episodes", 0) > 0:
             print(
@@ -155,6 +199,12 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
                 writer.add_scalar(f"Step_Reward/{term_name}", term_value.item(), iteration)
             for key, value in stair_stats.items():
                 writer.add_scalar(key, value, iteration)
+            if amp_stats is not None:
+                writer.add_scalar("AMP/style_reward", amp_style_sum / max(amp_gate_sum, 1.0), iteration)
+                writer.add_scalar("AMP/gated_fraction", amp_gate_sum / (train_cfg.num_steps_per_env * env.num_envs), iteration)
+                writer.add_scalar("AMP/weight", amp_weight, iteration)
+                for key in amp_stats.__dataclass_fields__:
+                    writer.add_scalar(f"AMP/{key}", getattr(amp_stats, key), iteration)
             for key, value in log_info.items():
                 if isinstance(value, torch.Tensor) and value.numel() == 1:
                     value = value.item()
@@ -163,7 +213,8 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
 
         if iteration % train_cfg.save_interval == 0 or iteration == train_cfg.max_iterations - 1:
             path = os.path.join(log_dir, f"model_{iteration}.pt")
-            torch.save({"iteration": iteration, **ppo.state_dict()}, path)
+            extra = {"amp": amp.state_dict()} if amp is not None else {}
+            torch.save({"iteration": iteration, **ppo.state_dict(), **extra}, path)
 
     if writer is not None:
         writer.close()
@@ -181,6 +232,21 @@ if __name__ == "__main__":
         if args_cli.max_iterations is not None:
             train_cfg.max_iterations = args_cli.max_iterations
         env_cfg.seed = train_cfg.seed
+        if args_cli.amp:
+            amp_cfg = train_cfg.amp
+            if args_cli.amp_weight is not None:
+                amp_cfg.reward_weight = args_cli.amp_weight
+            if args_cli.amp_warmup is not None:
+                amp_cfg.warmup_iters = args_cli.amp_warmup
+            if args_cli.amp_clips is not None:
+                amp_cfg.clips = tuple(args_cli.amp_clips)
+            if args_cli.wheel_slip_weight is not None:
+                amp_cfg.wheel_slip_weight = args_cli.wheel_slip_weight
+            env_cfg.rewards.wheel_contact_slip.weight = amp_cfg.wheel_slip_weight
+            if args_cli.amp_gait_scale != 1.0:
+                for name in ("feet_air_time_ang_z_M20", "rotation_gait_status", "rotation_gait_symmetry", "feet_slide_ang_z_cmd"):
+                    term = getattr(env_cfg.rewards, name)
+                    term.weight *= args_cli.amp_gait_scale
         if args_cli.stair_max_level is not None:
             env_cfg.curriculum.terrain_levels.params["max_level"] = args_cli.stair_max_level
         if args_cli.stair_command_mix is not None:
