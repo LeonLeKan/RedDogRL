@@ -32,7 +32,7 @@ parser.add_argument("--stair_command_mix", type=float, nargs=3, default=None, me
                     help="Override the stair command shares (forward backward lateral; turn gets the rest).")
 parser.add_argument("--amp", action="store_true",
                     help="Enable the AMP style reward for turn / lateral commands on flat tiles (amp.py).")
-parser.add_argument("--amp_weight", type=float, default=None, help="Override the final AMP style reward weight.")
+parser.add_argument("--amp_weight", type=float, default=None, help="Final AMP reward per second, before progress and style scaling.")
 parser.add_argument("--amp_warmup", type=int, default=None, help="Override the AMP reward ramp length [iterations].")
 parser.add_argument("--amp_clips", nargs="+", default=None, help="Reference clip names under assets/redDog/datasets.")
 parser.add_argument("--wheel_slip_weight", type=float, default=None, help="Override the wheel contact-slip reward weight.")
@@ -79,10 +79,11 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
 
     amp = None
     if args_cli.amp:
-        from amp import AmpTrainer
-        from config.tasks.velocity.mdp import amp_gate
+        from amp import AmpReward, AmpTrainer
+        from config.tasks.velocity.mdp import amp_targets
 
         amp = AmpTrainer(train_cfg.amp, os.path.join(PROJECT_ROOT, train_cfg.amp.dataset_dir), env.device)
+        amp_reward = AmpReward(train_cfg.amp, env.num_envs, env.step_dt, env.device)
         print(f"[INFO] AMP: {amp.expert.shape[0]} reference transitions from {amp.clip_names}")
 
     start_iteration = 0
@@ -112,7 +113,6 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
         start = time.time()
         rollout_reward = torch.zeros(env.num_envs, device=env.device)
         log_info = {}
-        amp_style_sum = amp_gate_sum = 0.0
         amp_weight = 0.0
         if amp is not None:
             ramp = min(1.0, (iteration - start_iteration + 1) / max(train_cfg.amp.warmup_iters, 1))
@@ -120,17 +120,19 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
         for _ in range(train_cfg.num_steps_per_env):
             if amp is not None:
                 amp_prev = obs["amp"]
-                gate = amp_gate(env)
+                targets = amp_targets(env)
             actions = ppo.act(obs)
             obs, rewards, terminated, time_outs, extras = env.step(actions)
             has_reset = bool((terminated | time_outs).any())
             next_obs = extras["final_obs"] if has_reset and "final_obs" in extras else obs
             if amp is not None:
-                style = amp.style_reward(amp_prev, next_obs["amp"])
-                rewards = rewards + amp_weight * gate.float() * style
-                amp.collect(amp_prev, next_obs["amp"], gate)
-                amp_style_sum += (style * gate).sum().item()
-                amp_gate_sum += gate.sum().item()
+                # Never reward an episode boundary or put a reset jump in the replay buffer.
+                targets.masked_fill_((terminated | time_outs)[:, None], 0.0)
+                amp_next = next_obs["amp"]
+                style = amp.style_reward(amp_prev, amp_next)
+                rewards = rewards + amp_reward.compute(targets, amp_next, style, amp_weight)
+                # Stalled and wrong-way transitions must remain available as negatives.
+                amp.collect(amp_prev, amp_next, targets.ne(0).any(dim=1))
             ppo.process_env_step(next_obs, rewards, terminated, time_outs)
             rollout_reward += rewards
             if has_reset and extras.get("log"):
@@ -157,10 +159,11 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
         )
 
         if amp_stats is not None:
-            gated = amp_gate_sum / (train_cfg.num_steps_per_env * env.num_envs)
-            style_mean = amp_style_sum / max(amp_gate_sum, 1.0)
+            motion = amp_reward.flush_stats(train_cfg.num_steps_per_env * env.num_envs)
             print(
-                f"        amp: w {amp_weight:.2f} | gated {gated:.2f} | style {style_mean:.3f} | "
+                f"        amp: w/s {amp_weight:.2f} | gated {motion['gated_fraction']:.3f} | "
+                f"style {motion['style_reward']:.3f} progress {motion['progress']:.3f} "
+                f"bonus/step {motion['bonus_per_step']:.5f} | "
                 f"D exp {amp_stats.expert_score:+.2f} pol {amp_stats.policy_score:+.2f} | "
                 f"acc exp {amp_stats.expert_acc:.2f} pol {amp_stats.policy_acc:.2f} | "
                 f"loss {amp_stats.loss:.3f} gp {amp_stats.grad_pen:.3f} | buf {amp.count}"
@@ -200,8 +203,8 @@ def main(task_name: str, env_cfg, train_cfg, log_dir: str) -> None:
             for key, value in stair_stats.items():
                 writer.add_scalar(key, value, iteration)
             if amp_stats is not None:
-                writer.add_scalar("AMP/style_reward", amp_style_sum / max(amp_gate_sum, 1.0), iteration)
-                writer.add_scalar("AMP/gated_fraction", amp_gate_sum / (train_cfg.num_steps_per_env * env.num_envs), iteration)
+                for key, value in motion.items():
+                    writer.add_scalar(f"AMP/{key}", value, iteration)
                 writer.add_scalar("AMP/weight", amp_weight, iteration)
                 for key in amp_stats.__dataclass_fields__:
                     writer.add_scalar(f"AMP/{key}", getattr(amp_stats, key), iteration)

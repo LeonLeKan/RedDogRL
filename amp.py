@@ -29,6 +29,7 @@ offset between the MuJoCo capture and the simulator.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 
@@ -42,6 +43,85 @@ _DATASET_LEG_TO_ENV = (1, 0, 3, 2)
 _LEG_PERM = [3 * leg + k for leg in _DATASET_LEG_TO_ENV for k in range(3)]
 
 DEFAULT_CLIPS = ("trot_left", "trot_right", "yaw_left", "yaw_right")
+
+
+def motion_targets(
+    command: torch.Tensor, yaw_target: torch.Tensor, flat: torch.Tensor,
+    lin_max: float = 0.3, side_min: float = 0.05, yaw_min: float = 0.1,
+) -> torch.Tensor:
+    """Snapshot one signed target per env, [vy, wz]. All zeros means AMP is off.
+
+    Lateral commands take priority: correcting heading must never pay for a stalled sidestep.
+    """
+    eligible = flat & (command[:, 0].abs() < lin_max)
+    vy = command[:, 1]
+    lateral = eligible & (vy.abs() > side_min)
+    turn = eligible & ~lateral & (yaw_target.abs() > yaw_min)
+    return torch.stack((torch.where(lateral, vy, 0.0), torch.where(turn, yaw_target, 0.0)), dim=1)
+
+
+class AmpReward:
+    """Turn a raw discriminator style score into a task-aligned per-step bonus."""
+
+    def __init__(self, cfg, num_envs: int, dt: float, device: str):
+        self.dt = dt
+        self.alpha = 1.0 - math.exp(-dt / cfg.progress_tau) if cfg.progress_tau > 0 else 1.0
+        self.deadband = torch.tensor([cfg.lateral_deadband, cfg.yaw_deadband], device=device)
+        self.velocity = torch.zeros(num_envs, 2, device=device)
+        self.direction = torch.zeros_like(self.velocity)
+        self.totals = torch.zeros(4, 6, device=device)
+
+    @torch.no_grad()
+    def compute(self, targets: torch.Tensor, nxt: torch.Tensor, style: torch.Tensor, weight: float) -> torch.Tensor:
+        """Use pre-step targets and post-step velocity. Pass zero targets on episode boundaries."""
+        direction = targets.sign()
+        speed = torch.stack((nxt[:, 25], nxt[:, 29]), dim=1)  # base-frame vy, wz
+        # Do not carry momentum between tasks, directions or episodes. Filter signed
+        # velocities before rectification to suppress rocking in place.
+        self.velocity.masked_fill_(direction != self.direction, 0.0)
+        self.velocity.lerp_(speed, self.alpha)
+        self.direction.copy_(direction)
+        along = torch.minimum(direction * self.velocity, direction * speed)
+        fraction = (along - self.deadband) / (targets.abs() - self.deadband).clamp_min(1e-6)
+        progress = fraction.clamp(0.0, 1.0).amax(dim=1)
+        bonus = self.dt * weight * progress * style
+
+        # Aggregate on device. Keep raw style separate from what PPO actually receives.
+        vy, wz = targets.unbind(1)
+        groups = torch.stack((vy > 0, vy < 0, wz > 0, wz < 0), dim=0)
+        values = torch.stack(
+            (torch.ones_like(style), style, progress, bonus, targets.abs().sum(1), (direction * speed).sum(1)),
+            dim=1,
+        )
+        self.totals += groups.float() @ values
+        return bonus
+
+    def flush_stats(self, num_steps: int) -> dict[str, float]:
+        """Summarize one rollout, retaining motion history across rollout boundaries."""
+        rows = self.totals.tolist()
+        self.totals.zero_()
+        count, style, progress, bonus, _, _ = map(sum, zip(*rows))
+        stats = {
+            "gated_fraction": count / num_steps,
+            "style_reward": style / max(count, 1),
+            "progress": progress / max(count, 1),
+            "bonus_per_step": bonus / num_steps,
+        }
+        for name, row in zip(("left", "right", "yaw_left", "yaw_right"), rows):
+            n = row[0]
+            stats[f"{name}/samples"] = n
+            if n:
+                for key, value in zip(("style", "progress", "bonus", "target_speed", "speed_along"), row[1:]):
+                    stats[f"{name}/{key}"] = value / n
+        return stats
+
+
+def frozen_pairs(pairs: torch.Tensor) -> torch.Tensor:
+    """Hard negatives: hold an expert pose for both frames with all velocities zero."""
+    frame = pairs[:, :AMP_FRAME_DIM].clone()
+    frame[:, 12:30] = 0.0  # joint velocities and base twist
+    frame[:, 45:57] = 0.0  # wheel-centre velocities
+    return torch.cat((frame, frame), dim=1)
 
 
 def frame_features(raw: torch.Tensor) -> torch.Tensor:
@@ -113,6 +193,7 @@ class AmpStats:
     policy_score: float = 0.0
     expert_acc: float = 0.0
     policy_acc: float = 0.0
+    frozen_score: float = 0.0
     grad_pen: float = 0.0
 
 
@@ -137,8 +218,13 @@ class AmpTrainer:
     def __init__(self, cfg, dataset_dir: str, device: str):
         self.cfg = cfg
         self.device = device
+        if not 0 <= cfg.frozen_fraction < 1:
+            raise ValueError("AMP frozen_fraction must be in [0, 1)")
+        self.n_frozen = int(cfg.batch_size * cfg.frozen_fraction)
+        self.n_policy = cfg.batch_size - self.n_frozen
         self.expert, names = load_reference(dataset_dir, tuple(cfg.clips), cfg.mirror)
         self.expert = self.expert.to(device)
+        self.frozen = frozen_pairs(self.expert)
         self.clip_names = names
 
         frames = torch.cat([self.expert[:, :AMP_FRAME_DIM], self.expert[:, AMP_FRAME_DIM:]], dim=0)
@@ -189,6 +275,18 @@ class AmpTrainer:
     def ready(self) -> bool:
         return self.count >= self.cfg.min_buffer
 
+    def _sample_negatives(self) -> torch.Tensor:
+        """Replay first (including mirrored failures), then stationary reference poses."""
+        policy = self.buffer[torch.randint(self.count, (self.n_policy,), device=self.device)]
+        if self.cfg.mirror and self.n_policy >= 2:
+            # Draws are exchangeable. Reflect both frames of half of the sampled pairs.
+            half = self.n_policy // 2
+            policy[:half] = mirror_features(policy[:half].view(half, 2, AMP_FRAME_DIM)).flatten(1)
+        if not self.n_frozen:
+            return policy
+        idx = torch.randint(self.frozen.shape[0], (self.n_frozen,), device=self.device)
+        return torch.cat((policy, self.frozen[idx]), dim=0)
+
     def update(self) -> AmpStats:
         self._flush_pending()
         stats = AmpStats()
@@ -196,18 +294,20 @@ class AmpTrainer:
             return stats
         cfg = self.cfg
         for _ in range(cfg.updates_per_iter):
-            policy = self.buffer[torch.randint(0, self.count, (cfg.batch_size,), device=self.device)]
+            negatives = self._normalize(self._sample_negatives())
             expert = self.expert[torch.randint(0, self.expert.shape[0], (cfg.batch_size,), device=self.device)]
-            policy = self._normalize(policy)
             expert = self._normalize(expert)
             if cfg.input_noise > 0.0:
-                policy = policy + cfg.input_noise * torch.randn_like(policy)
+                negatives = negatives + cfg.input_noise * torch.randn_like(negatives)
                 expert = expert + cfg.input_noise * torch.randn_like(expert)
             expert.requires_grad_(True)
 
             d_expert = self.disc(expert)
-            d_policy = self.disc(policy)
-            loss_gan = 0.5 * (torch.square(d_expert - 1.0).mean() + torch.square(d_policy + 1.0).mean())
+            d_negative = self.disc(negatives)
+            d_policy = d_negative[:self.n_policy]
+            if self.n_frozen:
+                stats.frozen_score += d_negative[self.n_policy:].mean().item()
+            loss_gan = 0.5 * (torch.square(d_expert - 1.0).mean() + torch.square(d_negative + 1.0).mean())
             grad = torch.autograd.grad(d_expert.sum(), expert, create_graph=True)[0]
             grad_pen = grad.square().sum(dim=-1).mean()
             loss = loss_gan + 0.5 * cfg.grad_penalty * grad_pen + cfg.logit_decay * self.disc.logit.weight.square().sum()

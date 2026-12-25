@@ -14,6 +14,7 @@ import math
 
 import torch
 
+from amp import motion_targets
 from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import ActionTerm, ActionTermCfg, ManagerTermBase
 from isaaclab.managers import RewardTermCfg as RewTerm
@@ -312,6 +313,13 @@ def track_lin_vel_xy_exp(env, std: float, command_name: str, asset_cfg: SceneEnt
     return torch.exp(-error / std**2)
 
 
+def _yaw_target(term, command: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use the filtered rate during a turn, then the latched heading correction."""
+    active_rate = getattr(term, "filtered_yaw_rate", torch.zeros_like(command[:, 2]))
+    rate_active = getattr(term, "yaw_rate_timer", torch.zeros_like(command[:, 2])) > 0.0
+    return torch.where(rate_active, active_rate, command[:, 2]), rate_active
+
+
 def track_ang_vel_z_exp(
     env,
     command_name: str,
@@ -330,9 +338,7 @@ def track_ang_vel_z_exp(
     asset: Articulation = env.scene[asset_cfg.name]
     command = env.command_manager.get_command(command_name)
     term = env.command_manager.get_term(command_name)
-    active_rate = getattr(term, "filtered_yaw_rate", torch.zeros_like(command[:, 2]))
-    rate_active = getattr(term, "yaw_rate_timer", torch.zeros_like(command[:, 2])) > 0.0
-    yaw_command = torch.where(rate_active, active_rate, command[:, 2])
+    yaw_command, rate_active = _yaw_target(term, command)
     error = torch.square(yaw_command - asset.data.root_ang_vel_b.torch[:, 2])
     # Keep stop/straight strict, but let a pure-lateral command yaw a little while it
     # tries to generate sideways motion instead of being forced to hold heading.
@@ -1033,6 +1039,19 @@ def amp_obs(env) -> torch.Tensor:
     )
 
 
+def amp_targets(
+    env,
+    command_name: str = "base_velocity",
+    lin_max: float = 0.3,
+    side_min: float = 0.05,
+    yaw_min: float = 0.1,
+) -> torch.Tensor:
+    """Snapshot the same targets as velocity tracking before step() advances the command."""
+    command = env.command_manager.get_command(command_name)
+    yaw, _ = _yaw_target(env.command_manager.get_term(command_name), command)
+    return motion_targets(command, yaw, _terrain_category(env) == FLAT, lin_max, side_min, yaw_min)
+
+
 def amp_gate(
     env,
     command_name: str = "base_velocity",
@@ -1040,14 +1059,8 @@ def amp_gate(
     side_min: float = 0.05,
     yaw_min: float = 0.1,
 ) -> torch.Tensor:
-    """Envs whose command is a turn / lateral step on flat tiles (the only ones AMP covers).
-
-    Forward/backward driving stays wheel-rolling, stopping has no clean reference (the standing
-    clip is 5.6 cm lower than the K204 stance) and stairs keep their own reward set.
-    """
-    command = env.command_manager.get_command(command_name)
-    moving = (torch.abs(command[:, 1]) > side_min) | (torch.abs(command[:, 2]) > yaw_min)
-    return moving & (torch.abs(command[:, 0]) < lin_max) & (_terrain_category(env) == FLAT)
+    """Keep the slip penalty active even when the policy is stalled."""
+    return amp_targets(env, command_name, lin_max, side_min, yaw_min).ne(0).any(dim=1)
 
 
 def wheel_contact_slip(

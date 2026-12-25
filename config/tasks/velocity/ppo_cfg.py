@@ -25,9 +25,14 @@ class AmpCfg:
     grad_penalty: float = 10.0
     logit_decay: float = 1.0e-2
     input_noise: float = 0.0
-    # style reward weight, ramped linearly from 0 over warmup_iters after training starts
+    # Fraction of discriminator negatives made by holding a reference pose still.
+    frozen_fraction: float = 0.25
+    # Same per-second units as RewardManager weights. At 50 Hz the max bonus is 0.04.
     reward_weight: float = 2.0
     warmup_iters: int = 300
+    progress_tau: float = 0.10  # seconds, signed velocity smoothing
+    lateral_deadband: float = 0.03  # m/s
+    yaw_deadband: float = 0.05  # rad/s
     wheel_slip_weight: float = -0.5
 
 

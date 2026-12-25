@@ -62,6 +62,29 @@ python train.py --task RedDog-Velocity-Flat-v0 --checkpoint logs/him_ppo/red_dog
 TensorBoard 里 `Episode_Reward/*` 只统计“当前这一步刚好 reset”的 env，样本很稀疏；
 `Step_Reward/*` 是全部 env 的每步加权均值，检查某个奖励项是否真的为 0 时看这个。
 
+### AMP 横移和转向
+
+`--amp` 在平地的小纵向速度指令下启用风格奖励。横移优先按机身横向速度计分，
+航向修正不能代替横移。转向按和角速度跟踪项相同的目标计分，按住转向时用滤波后的
+目标角速度，松开后用航向误差产生的修正量。轮端滑移惩罚共用这套指令筛选。
+
+- **权重单位已变更。** 每步额外奖励为 `step_dt × 当前权重 × 方向进度 × 原始风格分`。
+  `--amp_weight` 现在指定每秒权重。默认 2.0 在 50 Hz 下对应每步上限 0.04，
+  已包含时间缩放。旧检查点可加载，继续训练时使用新公式，新旧奖励数值不能直接比较。
+- 方向进度采用沿指令方向的瞬时速度和指数平滑速度中较小的值，扣掉死区后按目标速度
+  同样扣掉死区的值归一化，并限制在 0–1。默认平滑时间常数 0.10 s，横移死区
+  0.03 m/s，转向死区 0.05 rad/s。静止、反向、终止和超时均不给风格奖励。
+- 判别器仍接收未产生进度的策略样本。默认 25% 的负样本由专家姿态冻结、速度清零生成。
+  当 `mirror=True` 时，对一半回放样本同时镜像前后帧。参数见
+  [AmpCfg](config/tasks/velocity/ppo_cfg.py)。
+- TensorBoard 的 `AMP/style_reward` 仍为指令筛选后的原始风格分，`AMP/bonus_per_step`
+  是实际加给 PPO 的全环境每步均值。分别看 `AMP/left`、`AMP/right`、`AMP/yaw_left`、
+  `AMP/yaw_right` 下的 `target_speed`、`speed_along`、`progress`、`style`、`bonus`
+  与 `samples`，检查是否出现高分但不动的姿态。`AMP/frozen_score` 为静态负样本判别器
+  输出，目标为 −1。
+
+在项目 Python 环境里运行 `python -m unittest discover -s tests -v` 可离线检查奖励与负采样。
+
 ## 检查默认姿态
 
 ```bash
